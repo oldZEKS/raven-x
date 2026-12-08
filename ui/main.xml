@@ -1,0 +1,68 @@
+<Window Title="X" Width="440" Height="956" MinWidth="360" MinHeight="640" Transparent="true" Backdrop="Acrylic" Remember="iphone16promax">
+  <Shortcut Keys="Escape" Action="ui.escape"/>
+  <Overlay Slot.Fill="1">
+    <!-- Layer 1: Full-Height Scrollable Feed / Thread / Search / WebView -->
+    <VBox Name="main_stage" Spacing="0" Slot.Fill="1">
+      <ScrollBox Name="feed_scroll" Slot.Fill="1">
+        <VBox Name="feed_list" Spacing="0" Slot.Padding="0,92,0,96">
+          <Label Text="Loading..." Slot.Padding="16,16,16,16"/>
+        </VBox>
+      </ScrollBox>
+    </VBox>
+
+    <!-- Layer 2: Frosted Glass Floating Top Header (tweets blur smoothly underneath!) -->
+    <BackgroundBlur Name="top_bar" Style="Frosted" Tint="#000000" Slot.VAlign="Top" Slot.HAlign="Fill">
+      <VBox Spacing="0">
+        <HBox Spacing="4" Slot.Padding="10,10,10,2" Slot.VAlign="Center">
+          <HBox Name="left_action_host" Spacing="4"/>
+          <Label Text="" Slot.Fill="1"/>
+          <Label Text="𝕏" TextSize="24"/>
+          <Label Text="" Slot.Fill="1"/>
+          <Button Name="btn_refresh" Tooltip="Refresh" OnClicked="feed.refresh">
+            <Image Source="ui/icons/sync.svg" Width="17" Height="17"/>
+          </Button>
+          <Button Name="btn_settings" Tooltip="Settings" OnClicked="settings.open">
+            <Image Source="raven:settings" Width="17" Height="17"/>
+          </Button>
+        </HBox>
+
+        <HBox Spacing="0" Slot.Padding="10,0,10,4">
+          <Button Name="subtab_1" Text="For you" Slot.Fill="1" OnClicked="subtab.first"/>
+          <Button Name="subtab_2" Text="Following" Slot.Fill="1" OnClicked="subtab.second"/>
+        </HBox>
+
+        <Border Name="loading_strip" Height="2" Effect="aurora" EffectColor="#1D9BF0" EffectColor2="#0A84FF" Visibility="Collapsed"/>
+
+        <VBox Name="search_host" Spacing="0"/>
+        <Label Name="status_label" Text="" Wrap="true" Slot.Padding="14,0,14,2"/>
+      </VBox>
+    </BackgroundBlur>
+
+    <!-- Layer 3: Floating Compose FAB / Compact Compose Card / Repost Sheet -->
+    <VBox Name="compose_host" Slot.HAlign="Right" Slot.VAlign="Bottom" Slot.Padding="12,12,16,84"/>
+
+    <!-- Layer 3b: Fullscreen media viewer -->
+    <VBox Name="viewer_host" Slot.Fill="1"/>
+
+    <!-- Layer 4: Frosted Glass Floating Bottom Tab Bar (iPhone style) -->
+    <BackgroundBlur Style="Frosted" Tint="#000000" Slot.VAlign="Bottom" Slot.HAlign="Fill">
+      <HBox Name="bottom_nav" Spacing="0" Slot.Padding="8,8,8,12">
+        <Button Name="nav_home" Slot.Fill="1" OnClicked="nav.home">
+          <HBox Slot.HAlign="Center"><Image Source="raven:home" Width="24" Height="24"/></HBox>
+        </Button>
+        <Button Name="nav_search" Slot.Fill="1" OnClicked="nav.search">
+          <HBox Slot.HAlign="Center"><Image Source="raven:search" Width="24" Height="24"/></HBox>
+        </Button>
+        <Button Name="nav_grok" Slot.Fill="1" OnClicked="nav.grok">
+          <HBox Slot.HAlign="Center"><Image Source="ui/icons/grok.svg" Width="23" Height="23"/></HBox>
+        </Button>
+        <Button Name="nav_notifs" Slot.Fill="1" OnClicked="nav.notifs">
+          <HBox Slot.HAlign="Center"><Image Source="raven:bell" Width="24" Height="24"/></HBox>
+        </Button>
+        <Button Name="nav_chat" Slot.Fill="1" OnClicked="nav.chat">
+          <HBox Slot.HAlign="Center"><Image Source="raven:mail" Width="24" Height="24"/></HBox>
+        </Button>
+      </HBox>
+    </BackgroundBlur>
+  </Overlay>
+</Window>

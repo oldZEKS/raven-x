@@ -1,0 +1,2468 @@
+#include <Raven.h>
+
+#include "paths.h"
+#include "curl_import.h"
+#include "session_dpapi.h"
+#include "store.h"
+#include "http_winhttp.h"
+#include "tx_id.h"
+#include "graphql.h"
+#include "media_cache.h"
+#include "media_upload.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+typedef enum StageMode {
+    STAGE_FEED    = 0,
+    STAGE_SEARCH  = 1,
+    STAGE_COMPOSE = 2,
+    STAGE_WEBVIEW = 3
+} StageMode;
+
+typedef struct AppState {
+    XAppPaths      paths;
+    XSession       session;
+    XGraphQLConfig gql;
+    XTxIdState     tx_state;
+    XStore        *store;
+    XHttpClient   *http;
+    XViewer        viewer;
+    bool           viewer_ok;
+
+    Rid            window;
+    Rid            main_stage;
+    Rid            feed_scroll;
+    Rid            feed_list;
+    Rid            search_host;
+    Rid            search_input;
+    Rid            compose_host;
+    Rid            viewer_host;
+    Rid            top_bar;
+    Rid            compose_editor;
+    Rid            compose_attach_lbl;
+    Rid            status_label;
+    Rid            loading_strip;
+    Rid            cache_stats;
+    Rid            left_action_host;
+    Rid            subtab_1;
+    Rid            subtab_2;
+
+    StageMode      stage_mode;
+    XFeedKind      active_feed;
+    XTimelinePage  current_page;
+    uint32_t       render_gen;
+    int            visible_limit;
+    bool           data_saver;
+    bool           fetch_in_flight;
+
+    /* Repost / Quote action sheet state */
+    bool           repost_sheet_open;
+    bool           compose_open;
+    bool           settings_open;
+    bool           viewer_open;
+    bool           edit_profile_open;
+    Rid            edit_name_input;
+    Rid            edit_bio_input;
+    XTweet         detail_tweet;
+    size_t         repost_sheet_idx;
+
+    /* Composer state */
+    char           reply_to_id[32];
+    char           reply_to_handle[64];
+    char           reply_to_text[512];
+    char           quote_url[256];
+    char           quote_preview[512];
+    char           attached_file[512];
+
+    /* Cached SVG icon textures */
+    Rid            ic_reply, ic_repost, ic_repost_on, ic_heart, ic_heart_on;
+    Rid            ic_bookmark, ic_bookmark_on, ic_image, ic_video, ic_share, ic_compose;
+    Rid            ic_grok, ic_back, ic_verified, ic_views, ic_import;
+} AppState;
+
+static AppState g_app;
+
+static void on_raven_error(RError code, RSeverity severity, const char *detail) {
+    (void)severity;
+    fprintf(stderr, "[raven] %s: %s\n", Rerror_to_string(code), detail ? detail : "");
+}
+
+static void load_icons(void) {
+    g_app.ic_reply       = Rtexture_create_from_file("ui/icons/reply.svg");
+    g_app.ic_repost      = Rtexture_create_from_file("ui/icons/repost.svg");
+    g_app.ic_repost_on   = Rtexture_create_from_file("ui/icons/repost_active.svg");
+    g_app.ic_heart       = Rtexture_create_from_file("ui/icons/heart.svg");
+    g_app.ic_heart_on    = Rtexture_create_from_file("ui/icons/heart_active.svg");
+    g_app.ic_bookmark    = Rtexture_create_from_file("ui/icons/bookmark.svg");
+    g_app.ic_bookmark_on = Rtexture_create_from_file("ui/icons/bookmark_active.svg");
+    g_app.ic_image       = Rtexture_create_from_file("ui/icons/image.svg");
+    g_app.ic_video       = Rtexture_create_from_file("ui/icons/video.svg");
+    g_app.ic_share       = Rtexture_create_from_file("ui/icons/share.svg");
+    g_app.ic_compose     = Rtexture_create_from_file("ui/icons/compose.svg");
+    g_app.ic_grok        = Rtexture_create_from_file("ui/icons/grok.svg");
+    g_app.ic_back        = Rtexture_create_from_file("ui/icons/back.svg");
+    g_app.ic_verified    = Rtexture_create_from_file("ui/icons/verified.svg");
+    g_app.ic_views       = Rtexture_create_from_file("ui/icons/views.svg");
+    g_app.ic_import      = Rtexture_create_from_file("ui/icons/import.svg");
+}
+
+static void wrap_text(const char *src, char *dst, size_t dst_sz, int max_cols) {
+    if (!src || !dst || dst_sz == 0) return;
+    size_t o = 0; int col = 0; size_t last_sp = 0; bool has_sp = false;
+    for (const unsigned char *p = (const unsigned char *)src; *p && o + 2 < dst_sz; ++p) {
+        if (*p == '\r') continue;
+        if (*p == '\n') { dst[o++] = '\n'; col = 0; has_sp = false; continue; }
+        if (*p == ' ' || *p == '\t') { last_sp = o; has_sp = true; }
+        dst[o++] = (char)*p;
+        if ((*p & 0xC0) != 0x80) col++;
+        if (col >= max_cols) {
+            if (has_sp && last_sp > 0) { dst[last_sp] = '\n'; col = (int)(o - last_sp - 1); has_sp = false; }
+            else { dst[o++] = '\n'; col = 0; has_sp = false; }
+        }
+    }
+    dst[o] = '\0';
+}
+
+static bool make_preview(const char *wrapped, char *out, size_t out_sz, int max_lines, size_t max_chars) {
+    int lines = 1; size_t o = 0;
+    for (const char *p = wrapped; *p && o + 5 < out_sz; ++p) {
+        if (*p == '\n') { lines++; if (lines > max_lines) { memcpy(out + o, "...", 4); return true; } }
+        if (o >= max_chars && ((*p & 0xC0) != 0x80)) { memcpy(out + o, "...", 4); return true; }
+        out[o++] = *p;
+    }
+    out[o] = '\0';
+    return false;
+}
+
+static void format_short_time(const char *created_at, char *out, size_t out_sz) {
+    static const char *MONS[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    char dow[8], mon[8]; int day = 0, hh = 0, mm = 0, ss = 0, year = 0;
+    if (sscanf(created_at, "%7s %7s %d %d:%d:%d %*s %d", dow, mon, &day, &hh, &mm, &ss, &year) != 7) {
+        snprintf(out, out_sz, "%s", created_at); return;
+    }
+    int m = 0; for (int i = 0; i < 12; ++i) if (strcmp(mon, MONS[i]) == 0) { m = i; break; }
+    struct tm t = {0}; t.tm_year = year - 1900; t.tm_mon = m; t.tm_mday = day;
+    t.tm_hour = hh; t.tm_min = mm; t.tm_sec = ss;
+#ifdef _WIN32
+    time_t ts = _mkgmtime(&t);
+#else
+    time_t ts = timegm(&t);
+#endif
+    int64_t diff = (int64_t)time(NULL) - (int64_t)ts;
+    if (diff < 60)         snprintf(out, out_sz, "now");
+    else if (diff < 3600)  snprintf(out, out_sz, "%lldm", (long long)(diff / 60));
+    else if (diff < 86400) snprintf(out, out_sz, "%lldh", (long long)(diff / 3600));
+    else                   snprintf(out, out_sz, "%s %d", mon, day);
+}
+
+static void format_count(int32_t n, char *out, size_t out_sz) {
+    if (n <= 0)            out[0] = '\0';
+    else if (n >= 1000000) snprintf(out, out_sz, "%.1fM", n / 1000000.0);
+    else if (n >= 1000)    snprintf(out, out_sz, "%.1fK", n / 1000.0);
+    else                   snprintf(out, out_sz, "%d", n);
+}
+
+/* Exact count with thousands separators, like X's post detail ("3,119 Views") */
+static void format_views_exact(int32_t n, char *out, size_t out_sz) {
+    if (n <= 0) { out[0] = '\0'; return; }
+    char digits[16];
+    snprintf(digits, sizeof(digits), "%d", n);
+    size_t len = strlen(digits), o = 0;
+    for (size_t i = 0; i < len && o + 2 < out_sz; ++i) {
+        if (i > 0 && (len - i) % 3 == 0) out[o++] = ',';
+        out[o++] = digits[i];
+    }
+    out[o] = '\0';
+}
+
+/* "12:16 AM · Dec 8, 2026" in local time, from X's "Tue Dec 08 12:16:00 +0000 2026" */
+static void format_full_time(const char *created_at, char *out, size_t out_sz) {
+    static const char *MONS[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    char dow[8], mon[8]; int day = 0, hh = 0, mm = 0, ss = 0, year = 0;
+    if (sscanf(created_at, "%7s %7s %d %d:%d:%d %*s %d", dow, mon, &day, &hh, &mm, &ss, &year) != 7) {
+        snprintf(out, out_sz, "%s", created_at);
+        return;
+    }
+    int m = 0; for (int i = 0; i < 12; ++i) if (strcmp(mon, MONS[i]) == 0) { m = i; break; }
+    struct tm t = {0};
+    t.tm_year = year - 1900; t.tm_mon = m; t.tm_mday = day;
+    t.tm_hour = hh; t.tm_min = mm; t.tm_sec = ss;
+#ifdef _WIN32
+    time_t ts = _mkgmtime(&t);
+    struct tm lt;
+    localtime_s(&lt, &ts);
+#else
+    time_t ts = timegm(&t);
+    struct tm lt = *localtime(&ts);
+#endif
+    int hour12 = lt.tm_hour % 12; if (hour12 == 0) hour12 = 12;
+    snprintf(out, out_sz, "%d:%02d %s · %s %d, %d",
+             hour12, lt.tm_min, lt.tm_hour < 12 ? "AM" : "PM",
+             MONS[lt.tm_mon], lt.tm_mday, lt.tm_year + 1900);
+}
+
+static void format_bytes(int64_t b, char *out, size_t out_sz) {
+    if (b <= 0)              snprintf(out, out_sz, "Media");
+    else if (b >= 1048576)   snprintf(out, out_sz, "%.1f MB", b / 1048576.0);
+    else if (b >= 1024)      snprintf(out, out_sz, "%lld KB", (long long)(b / 1024));
+    else                     snprintf(out, out_sz, "%lld B", (long long)b);
+}
+
+static void update_status(const char *msg) {
+    if (g_app.status_label != R_INVALID_ID) Rlabel_set_text(g_app.status_label, msg ? msg : "");
+    (void)0;
+}
+
+/* iPhone-style activity hint: animated strip in the header + indeterminate taskbar progress. */
+static void update_loading(bool on) {
+    if (g_app.loading_strip != R_INVALID_ID)
+        Rwidget_set_visibility(g_app.loading_strip, on ? R_VISIBLE : R_COLLAPSED);
+    if (g_app.window != R_INVALID_ID)
+        Rwindow_set_taskbar_progress(g_app.window, on ? R_TASKBAR_PROGRESS_INDETERMINATE : R_TASKBAR_PROGRESS_NONE, 0.0f);
+}
+
+/* In post/profile sub-views the main X header goes away (like the iPhone app). */
+static void set_top_bar_visible(bool on) {
+    if (g_app.top_bar != R_INVALID_ID)
+        Rwidget_set_visibility(g_app.top_bar, on ? R_VISIBLE : R_COLLAPSED);
+    if (g_app.feed_list != R_INVALID_ID && !on)
+        Rslot_set_padding(g_app.feed_list, 0, 8, 0, 96);
+}
+
+
+static Rid make_bold_label(const char *text) {
+    char buf[300];
+    size_t o = 0;
+    buf[o++] = '*'; buf[o++] = '*';
+    for (const char *p = text ? text : ""; *p && o + 4 < sizeof(buf); ++p) {
+        if (*p == '*' || *p == '_' || *p == '`') continue;
+        buf[o++] = *p;
+    }
+    buf[o++] = '*'; buf[o++] = '*';
+    buf[o] = '\0';
+    Rid lbl = Rlabel_create(buf);
+    Rlabel_set_markdown(lbl, R_TRUE);
+    Rwidget_set_color(lbl, R_COLOR_TEXT, 0.96f, 0.97f, 0.98f, 1.0f);
+    return lbl;
+}
+
+static Rid make_icon_button_ex(Rid icon_tex, const char *label_txt, RButtonClickedCallback cb, void *user, Rid *out_img, Rid *out_lbl) {
+    Rid btn = Rbutton_create("");
+    Rid row = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(row, 5);
+    Rslot_set_valign(row, R_VALIGN_CENTER);
+    if (icon_tex != R_INVALID_ID) {
+        Rid img = Rwidget_create(R_WIDGET_IMAGE);
+        Rimage_set_texture(img, icon_tex);
+        Rwidget_add_child(row, img);
+        if (out_img) *out_img = img;
+    }
+    Rid lbl = Rlabel_create(label_txt ? label_txt : "");
+    Rwidget_set_color(lbl, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+    Rwidget_add_child(row, lbl);
+    if (out_lbl) *out_lbl = lbl;
+    Rwidget_add_child(btn, row);
+    if (cb) Rbutton_set_clicked_callback(btn, cb, user);
+    return btn;
+}
+
+static Rid make_icon_button(Rid icon_tex, const char *label_txt, RButtonClickedCallback cb, void *user) {    Rid btn = Rbutton_create("");
+    Rid row = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(row, 5);
+    Rslot_set_valign(row, R_VALIGN_CENTER);
+    if (icon_tex != R_INVALID_ID) {
+        Rid img = Rwidget_create(R_WIDGET_IMAGE);
+        Rimage_set_texture(img, icon_tex);
+        Rwidget_add_child(row, img);
+    }
+    if (label_txt && label_txt[0]) Rwidget_add_child(row, Rlabel_create(label_txt));
+    Rwidget_add_child(btn, row);
+    if (cb) Rbutton_set_clicked_callback(btn, cb, user);
+    return btn;
+}
+
+/* Forward declarations */
+static void render_feed(const char *filter_text);
+static void rebuild_overlay(void);
+static void open_full_composer(void);
+static void trigger_sync(bool load_older);
+static void update_tab_emphasis(void);
+static void update_left_header(void);
+/* One evenly spread cell of the action bar, like X's iPhone layout */
+static void add_action_slot(Rid acts, Rid w) {
+    Rid cell = Rwidget_create(R_WIDGET_HBOX);
+    Rslot_set_fill(cell, 1.0f);
+    Rwidget_add_child(cell, w);
+    Rwidget_add_child(acts, cell);
+}
+
+static void on_open_tweet_detail(Rid btn, void *user);
+static void on_profile_clicked(Rid btn, void *user);
+static void on_open_viewer_clicked(Rid btn, void *user);
+static void on_open_quote_clicked(Rid btn, void *user);
+static void on_view_quotes_clicked(Rid btn, void *u);
+static void on_toggle_data_saver(Rid btn, void *user);
+static void on_refresh_ids(Rid btn, void *user);
+static void on_sign_out(Rid btn, void *user);
+static void on_close_settings(Rid btn, void *user);
+static void on_settings_import_curl(Rid btn, void *user);
+static void on_paste_curl(Rid s, const char *a, void *u);
+static void on_open_edit_profile(Rid btn, void *u);
+static void on_save_profile(Rid btn, void *u);
+static void on_cancel_edit_profile(Rid btn, void *u);
+static void on_viewer_avatar_clicked(Rid btn, void *u);
+
+/* --- Async Media Jobs (Avatar, Blurred Preview + HEAD Size, Full-Res Download) --- */
+typedef enum MediaJobKind { MJOB_AVATAR, MJOB_BLUR_PREVIEW, MJOB_FULL_MEDIA } MediaJobKind;
+
+typedef struct CardCtx {
+    uint32_t gen;
+    size_t   idx;
+    Rid      media_slot;
+    Rid      body_label;
+    Rid      like_img;
+    Rid      like_lbl;
+    Rid      repost_img;
+    Rid      repost_lbl;
+    Rid      bmark_img;
+    char     media_path[512];
+    bool     media_is_video;
+    bool     expanded;
+} CardCtx;
+
+static CardCtx g_cards[128];
+
+typedef struct MediaJob {
+    MediaJobKind kind;
+    uint32_t     gen;
+    Rid          target;
+    Rid          size_badge;
+    char         url[512];
+    char         local_path[512];
+    int64_t      full_bytes;
+    int          avatar_px;
+    bool         is_video;
+    bool         ok;
+    bool         openable;
+    bool         persistent;
+    size_t       idx;
+} MediaJob;
+
+static void on_media_ready_ui(void *user) {
+    MediaJob *job = (MediaJob *)user;
+    if (job->ok && (job->gen == g_app.render_gen || job->persistent) && job->target != R_INVALID_ID) {
+        if (job->kind == MJOB_AVATAR || job->kind == MJOB_BLUR_PREVIEW) {
+            Rimage_set_texture(job->target, Rtexture_create_from_file_async(job->local_path));
+            if (job->kind == MJOB_BLUR_PREVIEW && job->size_badge != R_INVALID_ID) {
+                char sz_txt[32];
+                format_bytes(job->full_bytes, sz_txt, sizeof(sz_txt));
+                Rlabel_set_text(job->size_badge, sz_txt);
+            }
+        } else if (job->kind == MJOB_FULL_MEDIA) {
+            Rwidget_clear_children(job->target);
+            Rid media;
+            if (job->is_video) {
+                Rid vid = Rvideo_view_create();
+                Rvideo_view_set_controls(vid, R_TRUE);
+                Rvideo_view_load_file(vid, job->local_path);
+                media = vid;
+                Rslot_set_fill(media, 1.0f);
+            } else {
+                media = Rwidget_create(R_WIDGET_IMAGE);
+                Rimage_set_texture(media, Rtexture_create_from_file_async(job->local_path));
+                Rimage_set_stretch(media, R_STRETCH_FIT);
+                Rslot_set_fill(media, 1.0f);
+            }
+            Rwidget_play_transition(media, R_TRANSITION_FADE, 0.0f);
+            if (job->openable && job->idx < 128) {
+                CardCtx *c = &g_cards[job->idx];
+                snprintf(c->media_path, sizeof(c->media_path), "%s", job->local_path);
+                c->media_is_video = job->is_video;
+                Rid open_btn = Rbutton_create("");
+                Rwidget_add_child(open_btn, media);
+                Rbutton_set_clicked_callback(open_btn, on_open_viewer_clicked, c);
+                Rwidget_add_child(job->target, open_btn);
+            } else {
+                Rwidget_add_child(job->target, media);
+            }
+        }
+    }
+    free(job);
+}
+
+/* --- Fullscreen media viewer --- */
+static void on_close_viewer(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.viewer_open = false;
+    if (g_app.viewer_host != R_INVALID_ID) Rwidget_clear_children(g_app.viewer_host);
+}
+
+static void on_escape(Rid s, const char *a, void *u) {
+    (void)s; (void)a; (void)u;
+    if (g_app.viewer_open) { on_close_viewer(R_INVALID_ID, NULL); return; }
+    if (g_app.settings_open || g_app.compose_open || g_app.repost_sheet_open) {
+        g_app.settings_open = false;
+        g_app.compose_open = false;
+        g_app.repost_sheet_open = false;
+        rebuild_overlay();
+    }
+}
+
+static void open_media_viewer(const char *path, bool is_video) {
+    if (!path || !path[0] || g_app.viewer_host == R_INVALID_ID) return;
+    Rwidget_clear_children(g_app.viewer_host);
+
+    Rid bg = Rwidget_create(R_WIDGET_BORDER);
+    Rwidget_set_color(bg, R_COLOR_PANEL, 0.0f, 0.0f, 0.0f, 0.97f);
+    Rslot_set_fill(bg, 1.0f);
+
+    Rid col = Rwidget_create(R_WIDGET_VBOX);
+    Rpanel_set_spacing(col, 6);
+    Rslot_set_padding(col, 12, 8, 12, 12);
+    Rwidget_add_child(bg, col);
+
+    Rid top = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(top, 8);
+    Rid close = Rbutton_create("✕ Close");
+    Rbutton_set_clicked_callback(close, on_close_viewer, NULL);
+    Rwidget_add_child(top, close);
+    Rid sp = Rlabel_create(""); Rslot_set_fill(sp, 1.0f); Rwidget_add_child(top, sp);
+    Rwidget_add_child(col, top);
+
+    Rid media = Rwidget_create(R_WIDGET_VBOX);
+    Rslot_set_fill(media, 1.0f);
+    Rwidget_add_child(col, media);
+
+    if (is_video) {
+        Rid vid = Rvideo_view_create();
+        Rvideo_view_set_controls(vid, R_TRUE);
+        Rvideo_view_load_file(vid, path);
+        Rwidget_add_child(media, vid);
+    } else {
+        Rid img = Rwidget_create(R_WIDGET_IMAGE);
+        Rimage_set_texture(img, Rtexture_create_from_file_async(path));
+        Rimage_set_stretch(img, R_STRETCH_FIT);
+        Rwidget_add_child(media, img);
+    }
+
+    Rwidget_play_transition(bg, R_TRANSITION_FADE, 0.0f);
+    g_app.viewer_open = true;
+    Rwidget_add_child(g_app.viewer_host, bg);
+}
+
+static void on_open_viewer_clicked(Rid btn, void *user) {
+    (void)btn;
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || !c->media_path[0]) return;
+    open_media_viewer(c->media_path, c->media_is_video);
+}
+
+static void media_worker(void *user) {
+    MediaJob *job = (MediaJob *)user;
+    if (job->kind == MJOB_AVATAR) {
+        job->ok = x_media_cache_resolve(g_app.store, g_app.http, g_app.paths.media_dir,
+                                        job->url, job->avatar_px ? job->avatar_px : 40, job->local_path, sizeof(job->local_path));
+    } else if (job->kind == MJOB_BLUR_PREVIEW) {
+        job->ok = x_media_cache_blurred_preview(g_app.store, g_app.http, g_app.paths.media_dir,
+                                                job->url, job->is_video,
+                                                job->local_path, sizeof(job->local_path),
+                                                &job->full_bytes);
+    } else {
+        job->ok = x_media_cache_resolve(g_app.store, g_app.http, g_app.paths.media_dir,
+                                        job->url, 0, job->local_path, sizeof(job->local_path));
+    }
+    Rtask_post(on_media_ready_ui, job);
+}
+
+/* --- Bounded media worker pool: at most MEDIA_POOL_THREADS downloads/decodes at once,
+       so a feed render with 80+ avatars and previews never floods the shared pool. --- */
+#define MEDIA_POOL_THREADS 3
+#define MEDIA_QUEUE_CAP     256
+static MediaJob *g_media_queue[MEDIA_QUEUE_CAP];
+static int g_media_head, g_media_tail, g_media_count;
+static CRITICAL_SECTION g_media_lock;
+static CONDITION_VARIABLE g_media_cv;
+static bool g_media_stop;
+
+static void media_pool_push(MediaJob *job) {
+    if (!job) return;
+    EnterCriticalSection(&g_media_lock);
+    if (g_media_count < MEDIA_QUEUE_CAP) {
+        g_media_queue[g_media_tail] = job;
+        g_media_tail = (g_media_tail + 1) % MEDIA_QUEUE_CAP;
+        g_media_count++;
+        WakeConditionVariable(&g_media_cv);
+    } else {
+        free(job);
+    }
+    LeaveCriticalSection(&g_media_lock);
+}
+
+static DWORD WINAPI media_pool_thread(LPVOID param) {
+    (void)param;
+    for (;;) {
+        EnterCriticalSection(&g_media_lock);
+        while (g_media_count == 0 && !g_media_stop) {
+            SleepConditionVariableCS(&g_media_cv, &g_media_lock, INFINITE);
+        }
+        if (g_media_stop && g_media_count == 0) {
+            LeaveCriticalSection(&g_media_lock);
+            break;
+        }
+        MediaJob *job = g_media_queue[g_media_head];
+        g_media_head = (g_media_head + 1) % MEDIA_QUEUE_CAP;
+        g_media_count--;
+        LeaveCriticalSection(&g_media_lock);
+
+        media_worker(job);
+    }
+    return 0;
+}
+
+static void media_pool_start(void) {
+    InitializeCriticalSection(&g_media_lock);
+    InitializeConditionVariable(&g_media_cv);
+    for (int i = 0; i < MEDIA_POOL_THREADS; ++i) {
+        HANDLE h = CreateThread(NULL, 0, media_pool_thread, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+    }
+}
+
+static void on_toggle_show_more(Rid btn, void *user) {
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    const XTweet *t = &g_app.current_page.tweets[c->idx];
+    c->expanded = !c->expanded;
+    char wrapped[4608];
+    wrap_text(t->text, wrapped, sizeof(wrapped), 43);
+    if (c->expanded) {
+        Rlabel_set_text(c->body_label, wrapped);
+        Rbutton_set_text(btn, "Show less");
+    } else {
+        char preview[512];
+        make_preview(wrapped, preview, sizeof(preview), 5, 220);
+        Rlabel_set_text(c->body_label, preview);
+        Rbutton_set_text(btn, "Show more");
+    }
+    Rwidget_play_transition(c->body_label, R_TRANSITION_FADE, 0.0f);
+}
+
+static void on_load_media_clicked(Rid btn, void *user) {
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    const XTweet *t = &g_app.current_page.tweets[c->idx];
+    if (!t->media_url[0]) return;
+    Rbutton_set_text(btn, "Loading...");
+    MediaJob *job = (MediaJob *)calloc(1, sizeof(MediaJob));
+    if (!job) return;
+    job->kind = MJOB_FULL_MEDIA;
+    job->gen = c->gen;
+    job->target = c->media_slot;
+    job->idx = c->idx;
+    job->openable = true;
+    job->is_video = (t->media_type == X_MEDIA_VIDEO);
+    snprintf(job->url, sizeof(job->url), "%s", t->media_url);
+    media_pool_push(job);
+}
+
+/* --- Mutations --- */
+typedef enum MutKind { MUT_LIKE, MUT_REPOST, MUT_BOOKMARK, MUT_POST } MutKind;
+typedef struct MutJob {
+    MutKind kind;
+    char    tweet_id[32];
+    char    text[2048];
+    char    quote_url[256];
+    char    media_path[512];
+    bool    target_state;
+    int     http_status;
+    bool    ok;
+} MutJob;
+
+static void on_mut_done_ui(void *user) {
+    MutJob *mj = (MutJob *)user;
+    update_loading(false);
+    if (mj->kind == MUT_POST) {
+        if (mj->ok) {
+            update_status("Posted!");
+            g_app.attached_file[0] = '\0';
+            g_app.compose_open = false;
+            g_app.stage_mode = STAGE_FEED;
+            render_feed(NULL);
+            rebuild_overlay();
+            trigger_sync(false);
+        } else {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Post failed (HTTP %d)", mj->http_status);
+            update_status(msg);
+        }
+    } else if (!mj->ok) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Action failed (HTTP %d)", mj->http_status);
+        update_status(msg);
+    }
+    free(mj);
+}
+
+static void mut_worker(void *user) {
+    MutJob *mj = (MutJob *)user;
+    if (!g_app.tx_state.initialized)
+        x_tx_id_bootstrap(g_app.http, g_app.paths.tx_cache_path, &g_app.tx_state);
+    if (!g_app.gql.favorite_tweet_id[0] || !g_app.gql.create_tweet_id[0]) {
+        if (x_graphql_discover_ids(g_app.http, &g_app.gql))
+            x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+    }
+    switch (mj->kind) {
+        case MUT_LIKE:
+            mj->ok = x_graphql_toggle_like(g_app.http, &g_app.gql, &g_app.session,
+                                           &g_app.tx_state, mj->tweet_id, mj->target_state, &mj->http_status);
+            break;
+        case MUT_REPOST:
+            mj->ok = x_graphql_toggle_repost(g_app.http, &g_app.gql, &g_app.session,
+                                             &g_app.tx_state, mj->tweet_id, mj->target_state, &mj->http_status);
+            break;
+        case MUT_BOOKMARK:
+            mj->ok = x_graphql_toggle_bookmark(g_app.http, &g_app.gql, &g_app.session,
+                                               &g_app.tx_state, mj->tweet_id, mj->target_state, &mj->http_status);
+            break;
+        case MUT_POST:
+            {
+                char media_id[32] = {0};
+                if (mj->media_path[0]) {
+                    XMediaUploadResult up;
+                    memset(&up, 0, sizeof(up));
+                    if (!x_media_upload_file(g_app.http, &g_app.session, &g_app.gql, mj->media_path, &up)) {
+                        mj->ok = false;
+                        mj->http_status = up.http_status;
+                        break;
+                    }
+                    snprintf(media_id, sizeof(media_id), "%s", up.media_id);
+                }
+                mj->ok = x_graphql_create_tweet(g_app.http, &g_app.gql, &g_app.session,
+                                                &g_app.tx_state, mj->text, mj->tweet_id,
+                                                mj->quote_url, media_id, &mj->http_status);
+            }
+            break;
+    }
+    Rtask_post(on_mut_done_ui, mj);
+}
+
+static void on_like_clicked(Rid btn, void *user) {
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    XTweet *t = &g_app.current_page.tweets[c->idx];
+    t->favorited = !t->favorited;
+    t->like_count += t->favorited ? 1 : -1;
+    if (t->like_count < 0) t->like_count = 0;
+    Rwidget_play_transition(btn, R_TRANSITION_POP, 0.0f);
+    x_store_update_interaction(g_app.store, t->id, t->favorited, t->like_count,
+                               t->retweeted, t->retweet_count, t->bookmarked);
+    if (c->like_img != R_INVALID_ID) Rimage_set_texture(c->like_img, t->favorited ? g_app.ic_heart_on : g_app.ic_heart);
+    if (c->like_lbl != R_INVALID_ID) { char cl[16]; format_count(t->like_count, cl, sizeof(cl)); Rlabel_set_text(c->like_lbl, cl); }
+    MutJob *mj = (MutJob *)calloc(1, sizeof(MutJob));
+    if (mj) { mj->kind = MUT_LIKE; mj->target_state = t->favorited; snprintf(mj->tweet_id, sizeof(mj->tweet_id), "%s", t->id); Rtask_run_async(mut_worker, mj); }
+}
+
+/* Clicking Repost opens Repost / Quote / Cancel sheet */
+static void on_repost_clicked(Rid btn, void *user) {
+    (void)btn;
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    g_app.repost_sheet_open = true;
+    g_app.repost_sheet_idx = c->idx;
+    rebuild_overlay();
+}
+
+static void on_sheet_repost(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.repost_sheet_open = false;
+    if (g_app.repost_sheet_idx < g_app.current_page.count) {
+        XTweet *t = &g_app.current_page.tweets[g_app.repost_sheet_idx];
+        t->retweeted = !t->retweeted;
+        t->retweet_count += t->retweeted ? 1 : -1;
+        if (t->retweet_count < 0) t->retweet_count = 0;
+        x_store_update_interaction(g_app.store, t->id, t->favorited, t->like_count,
+                                   t->retweeted, t->retweet_count, t->bookmarked);
+        MutJob *mj = (MutJob *)calloc(1, sizeof(MutJob));
+        if (mj) { mj->kind = MUT_REPOST; mj->target_state = t->retweeted; snprintf(mj->tweet_id, sizeof(mj->tweet_id), "%s", t->id); Rtask_run_async(mut_worker, mj); }
+    }
+    if (g_app.repost_sheet_idx < 128 && g_app.repost_sheet_idx < g_app.current_page.count) {
+        CardCtx *c = &g_cards[g_app.repost_sheet_idx];
+        const XTweet *t = &g_app.current_page.tweets[g_app.repost_sheet_idx];
+        if (c->repost_img != R_INVALID_ID) Rimage_set_texture(c->repost_img, t->retweeted ? g_app.ic_repost_on : g_app.ic_repost);
+        if (c->repost_lbl != R_INVALID_ID) { char crt[16]; format_count(t->retweet_count, crt, sizeof(crt)); Rlabel_set_text(c->repost_lbl, crt); }
+    }
+    rebuild_overlay();
+}
+
+static void on_sheet_quote(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.repost_sheet_open = false;
+    if (g_app.repost_sheet_idx < g_app.current_page.count) {
+        const XTweet *t = &g_app.current_page.tweets[g_app.repost_sheet_idx];
+        g_app.reply_to_id[0] = '\0';
+        g_app.reply_to_handle[0] = '\0';
+        snprintf(g_app.quote_url, sizeof(g_app.quote_url), "https://x.com/%s/status/%s",
+                 t->author_handle[0] ? t->author_handle : "i", t->id);
+        snprintf(g_app.quote_preview, sizeof(g_app.quote_preview), "@%s: %.200s",
+                 t->author_handle, t->text);
+        open_full_composer();
+    }
+}
+
+static void on_sheet_cancel(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.repost_sheet_open = false;
+    rebuild_overlay();
+}
+
+static void on_bookmark_clicked(Rid btn, void *user) {
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    XTweet *t = &g_app.current_page.tweets[c->idx];
+    t->bookmarked = !t->bookmarked;
+    Rwidget_play_transition(btn, R_TRANSITION_POP, 0.0f);
+    x_store_update_interaction(g_app.store, t->id, t->favorited, t->like_count,
+                               t->retweeted, t->retweet_count, t->bookmarked);
+    if (c->bmark_img != R_INVALID_ID) Rimage_set_texture(c->bmark_img, t->bookmarked ? g_app.ic_bookmark_on : g_app.ic_bookmark);
+    MutJob *mj = (MutJob *)calloc(1, sizeof(MutJob));
+    if (mj) { mj->kind = MUT_BOOKMARK; mj->target_state = t->bookmarked; snprintf(mj->tweet_id, sizeof(mj->tweet_id), "%s", t->id); Rtask_run_async(mut_worker, mj); }
+}
+
+static void on_reply_clicked(Rid btn, void *user) {
+    (void)btn;
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    const XTweet *t = &g_app.current_page.tweets[c->idx];
+    g_app.quote_url[0] = '\0';
+    g_app.quote_preview[0] = '\0';
+    snprintf(g_app.reply_to_id, sizeof(g_app.reply_to_id), "%s", t->id);
+    snprintf(g_app.reply_to_handle, sizeof(g_app.reply_to_handle), "%s", t->author_handle);
+    snprintf(g_app.reply_to_text, sizeof(g_app.reply_to_text), "%.240s", t->text);
+    open_full_composer();
+}
+
+static void on_share_clicked(Rid btn, void *user) {
+    (void)btn;
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    const XTweet *t = &g_app.current_page.tweets[c->idx];
+#ifdef _WIN32
+    char url[256];
+    snprintf(url, sizeof(url), "https://x.com/%s/status/%s",
+             t->author_handle[0] ? t->author_handle : "i", t->id);
+    ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+#else
+    (void)t;
+#endif
+}
+
+/* --- Compact Bottom-Docked Compose Card (leaves feed visible above!) --- */
+static void on_compose_back(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.compose_open = false;
+    rebuild_overlay();
+}
+
+static void on_compose_attach_image(Rid btn, void *u) {
+    (void)btn; (void)u;
+    RFileDialogDesc desc = { .parent = g_app.window, .title = "Attach Image or Video" };
+    const char *path = Rfile_dialog_open(&desc);
+    if (path && path[0]) {
+        snprintf(g_app.attached_file, sizeof(g_app.attached_file), "%s", path);
+        if (g_app.compose_attach_lbl != R_INVALID_ID) {
+            char msg[256]; snprintf(msg, sizeof(msg), "Attached: %s", path);
+            Rlabel_set_text(g_app.compose_attach_lbl, msg);
+        }
+    }
+}
+
+static void on_compose_save_draft(Rid btn, void *u) {
+    (void)btn; (void)u;
+    if (g_app.compose_editor == R_INVALID_ID) return;
+    const char *md = Rrich_text_editor_get_markdown(g_app.compose_editor);
+    if (!md || !md[0]) return;
+    char dpath[512]; snprintf(dpath, sizeof(dpath), "%s\\draft.txt", g_app.paths.root_dir);
+    FILE *fp = fopen(dpath, "wb");
+    if (fp) { fwrite(md, 1, strlen(md), fp); fclose(fp); update_status("Draft saved"); }
+}
+
+static void on_compose_post(Rid btn, void *u) {
+    (void)btn; (void)u;
+    if (g_app.compose_editor == R_INVALID_ID) return;
+    const char *md = Rrich_text_editor_get_markdown(g_app.compose_editor);
+    if (!md || !md[0]) { update_status("Write something first"); return; }
+    update_loading(true);
+    update_status("");
+    MutJob *mj = (MutJob *)calloc(1, sizeof(MutJob));
+    if (!mj) return;
+    mj->kind = MUT_POST;
+    snprintf(mj->text, sizeof(mj->text), "%s", md);
+    snprintf(mj->tweet_id, sizeof(mj->tweet_id), "%s", g_app.reply_to_id);
+    snprintf(mj->quote_url, sizeof(mj->quote_url), "%s", g_app.quote_url);
+    snprintf(mj->media_path, sizeof(mj->media_path), "%s", g_app.attached_file);
+    Rtask_run_async(mut_worker, mj);
+}
+
+static void on_fab_open(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.reply_to_id[0] = '\0'; g_app.reply_to_handle[0] = '\0';
+    g_app.quote_url[0] = '\0'; g_app.quote_preview[0] = '\0'; g_app.attached_file[0] = '\0';
+    open_full_composer();
+}
+
+static void open_full_composer(void) {
+    g_app.repost_sheet_open = false;
+    g_app.compose_open = true;
+    rebuild_overlay();
+}
+
+static void rebuild_overlay(void) {
+    Rwidget_clear_children(g_app.compose_host);
+    g_app.compose_editor = R_INVALID_ID;
+    if (g_app.compose_open) {
+        Rid sheet = Rwidget_create(R_WIDGET_BORDER);
+        Rwidget_set_color(sheet, R_COLOR_PANEL, 0.06f, 0.08f, 0.10f, 0.96f);
+        Rwidget_set_color(sheet, R_COLOR_BORDER, 0.25f, 0.30f, 0.35f, 0.85f);
+        Rid box = Rwidget_create(R_WIDGET_VBOX);
+        Rpanel_set_spacing(box, 8);
+        Rslot_set_padding(box, 12, 10, 12, 10);
+        Rwidget_add_child(sheet, box);
+
+        Rid top = Rwidget_create(R_WIDGET_HBOX);
+        Rpanel_set_spacing(top, 8);
+        Rwidget_add_child(top, make_icon_button(g_app.ic_back, "Close", on_compose_back, NULL));
+        Rid sp = Rlabel_create(""); Rslot_set_fill(sp, 1.0f); Rwidget_add_child(top, sp);
+        Rid dbtn = Rbutton_create("Drafts");
+        Rwidget_set_color(dbtn, R_COLOR_TEXT, 0.114f, 0.608f, 0.941f, 1.0f);
+        Rbutton_set_clicked_callback(dbtn, on_compose_save_draft, NULL);
+        Rwidget_add_child(top, dbtn);
+        Rid pbtn = Rbutton_create(g_app.reply_to_id[0] ? "Reply" : "Post");
+        Rwidget_set_color(pbtn, R_COLOR_TEXT, 0.114f, 0.608f, 0.941f, 1.0f);
+        Rbutton_set_clicked_callback(pbtn, on_compose_post, NULL);
+        Rwidget_add_child(top, pbtn);
+        Rwidget_add_child(box, top);
+
+        if (g_app.reply_to_handle[0]) {
+            char rh[96]; snprintf(rh, sizeof(rh), "Replying to @%s", g_app.reply_to_handle);
+            Rid rhl = Rlabel_create(rh);
+            Rwidget_set_color(rhl, R_COLOR_TEXT, 0.114f, 0.608f, 0.941f, 1.0f);
+            Rwidget_add_child(box, rhl);
+        } else if (g_app.quote_preview[0]) {
+            char qp[128]; snprintf(qp, sizeof(qp), "Quoting %.90s...", g_app.quote_preview);
+            Rid qpl = Rlabel_create(qp);
+            Rwidget_set_color(qpl, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+            Rwidget_add_child(box, qpl);
+        }
+
+        /* Compact 3-line prose editor (doesn't take over the whole screen) */
+        g_app.compose_editor = Rrich_text_editor_create();
+        Rrich_text_editor_set_toolbar(g_app.compose_editor, R_FALSE);
+        Rslot_set_padding(g_app.compose_editor, 0, 2, 0, 2);
+        Rwidget_add_child(box, g_app.compose_editor);
+
+        g_app.compose_attach_lbl = Rlabel_create("");
+        Rwidget_add_child(box, g_app.compose_attach_lbl);
+
+        Rid bar = Rwidget_create(R_WIDGET_HBOX);
+        Rpanel_set_spacing(bar, 10);
+        Rwidget_add_child(bar, make_icon_button(g_app.ic_image, "Attach", on_compose_attach_image, NULL));
+        Rwidget_add_child(box, bar);
+
+        Rwidget_play_transition(sheet, R_TRANSITION_FLY_UP, 0.0f);
+        Rwidget_add_child(g_app.compose_host, sheet);
+        return;
+    }
+
+    if (g_app.repost_sheet_open) {
+        Rid sheet = Rwidget_create(R_WIDGET_BORDER);
+        Rid box = Rwidget_create(R_WIDGET_VBOX);
+        Rpanel_set_spacing(box, 8);
+        Rslot_set_padding(box, 14, 12, 14, 12);
+        Rwidget_add_child(sheet, box);
+
+        bool already = (g_app.repost_sheet_idx < g_app.current_page.count &&
+                        g_app.current_page.tweets[g_app.repost_sheet_idx].retweeted);
+        Rwidget_add_child(box, make_icon_button(g_app.ic_repost, already ? "Undo Repost" : "Repost", on_sheet_repost, NULL));
+        Rwidget_add_child(box, make_icon_button(g_app.ic_compose, "Quote", on_sheet_quote, NULL));
+        Rid cancel = Rbutton_create("Cancel");
+        Rbutton_set_clicked_callback(cancel, on_sheet_cancel, NULL);
+        Rwidget_add_child(box, cancel);
+
+        Rwidget_play_transition(sheet, R_TRANSITION_FLY_UP, 0.0f);
+        Rwidget_add_child(g_app.compose_host, sheet);
+        return;
+    }
+
+    if (g_app.settings_open) {
+        Rid sheet = Rwidget_create(R_WIDGET_BORDER);
+        Rid box = Rwidget_create(R_WIDGET_VBOX);
+        Rpanel_set_spacing(box, 10);
+        Rslot_set_padding(box, 14, 12, 14, 14);
+        Rwidget_add_child(sheet, box);
+
+        Rwidget_add_child(box, make_bold_label("Settings"));
+
+        Rid ds_row = Rwidget_create(R_WIDGET_HBOX);
+        Rpanel_set_spacing(ds_row, 8);
+        Rid ds_lbl = Rlabel_create("Data Saver");
+        Rslot_set_fill(ds_lbl, 1.0f);
+        Rwidget_add_child(ds_row, ds_lbl);
+        Rid ds_btn = Rbutton_create(g_app.data_saver ? "On" : "Off");
+        Rwidget_set_color(ds_btn, R_COLOR_TEXT, 0.114f, 0.608f, 0.941f, 1.0f);
+        Rbutton_set_clicked_callback(ds_btn, on_toggle_data_saver, NULL);
+        Rwidget_add_child(ds_row, ds_btn);
+        Rwidget_add_child(box, ds_row);
+
+        Rid ids_btn = Rbutton_create("Refresh query IDs");
+        Rbutton_set_clicked_callback(ids_btn, on_refresh_ids, NULL);
+        Rwidget_add_child(box, ids_btn);
+
+        Rid imp_btn = Rbutton_create("Import cURL from clipboard");
+        Rbutton_set_clicked_callback(imp_btn, on_settings_import_curl, NULL);
+        Rwidget_add_child(box, imp_btn);
+
+        Rid so_btn = Rbutton_create("Sign out");
+        Rwidget_set_color(so_btn, R_COLOR_TEXT, 0.95f, 0.35f, 0.35f, 1.0f);
+        Rbutton_set_clicked_callback(so_btn, on_sign_out, NULL);
+        Rwidget_add_child(box, so_btn);
+
+        Rid close = Rbutton_create("Close");
+        Rbutton_set_clicked_callback(close, on_close_settings, NULL);
+        Rwidget_add_child(box, close);
+
+        Rwidget_play_transition(sheet, R_TRANSITION_FLY_UP, 0.0f);
+        Rwidget_add_child(g_app.compose_host, sheet);
+        return;
+    }
+
+    if (g_app.edit_profile_open) {
+        Rid sheet = Rwidget_create(R_WIDGET_BORDER);
+        Rid box = Rwidget_create(R_WIDGET_VBOX);
+        Rpanel_set_spacing(box, 8);
+        Rslot_set_padding(box, 14, 12, 14, 14);
+        Rwidget_add_child(sheet, box);
+
+        Rwidget_add_child(box, make_bold_label("Edit profile"));
+
+        Rwidget_add_child(box, Rlabel_create("Name"));
+        g_app.edit_name_input = Rwidget_create(R_WIDGET_TEXT_INPUT);
+        Rtext_input_set_text(g_app.edit_name_input, g_app.viewer.name);
+        Rwidget_add_child(box, g_app.edit_name_input);
+
+        Rwidget_add_child(box, Rlabel_create("Bio"));
+        g_app.edit_bio_input = Rwidget_create(R_WIDGET_TEXT_INPUT);
+        Rtext_input_set_text(g_app.edit_bio_input, g_app.viewer.bio);
+        Rwidget_add_child(box, g_app.edit_bio_input);
+
+        Rid row = Rwidget_create(R_WIDGET_HBOX);
+        Rpanel_set_spacing(row, 8);
+        Rid cancel = Rbutton_create("Cancel");
+        Rbutton_set_clicked_callback(cancel, on_cancel_edit_profile, NULL);
+        Rid save = Rbutton_create("Save");
+        Rwidget_set_color(save, R_COLOR_TEXT, 0.114f, 0.608f, 0.941f, 1.0f);
+        Rbutton_set_clicked_callback(save, on_save_profile, NULL);
+        Rwidget_add_child(row, cancel);
+        Rwidget_add_child(row, save);
+        Rwidget_add_child(box, row);
+
+        Rwidget_play_transition(sheet, R_TRANSITION_FLY_UP, 0.0f);
+        Rwidget_add_child(g_app.compose_host, sheet);
+        return;
+    }
+
+    /* Floating Compose FAB (iPhone style: blue circle) */
+    Rid fab = Rbutton_create("");
+    Rid circle = Rwidget_create(R_WIDGET_BORDER);
+    Rborder_set_corner_radius(circle, 28, 28, 28, 28);
+    Rwidget_set_attribute(circle, "Width", "56");
+    Rwidget_set_attribute(circle, "Height", "56");
+    Rwidget_set_color(circle, R_COLOR_PANEL, 0.114f, 0.608f, 0.941f, 1.0f);
+    Rid fic = Rwidget_create(R_WIDGET_IMAGE);
+    Rimage_set_texture(fic, g_app.ic_compose);
+    Rslot_set_halign(fic, R_HALIGN_CENTER);
+    Rslot_set_valign(fic, R_VALIGN_CENTER);
+    Rwidget_set_color(fic, R_COLOR_TEXT, 1.0f, 1.0f, 1.0f, 1.0f);
+    Rwidget_add_child(circle, fic);
+    Rwidget_add_child(fab, circle);
+    Rbutton_set_clicked_callback(fab, on_fab_open, NULL);
+    Rwidget_play_transition(fab, R_TRANSITION_POP, 0.0f);
+    Rwidget_add_child(g_app.compose_host, fab);
+}
+
+/* --- Settings sheet --- */
+static void on_open_settings(Rid s, const char *a, void *u) {
+    (void)s; (void)a; (void)u;
+    g_app.settings_open = true;
+    g_app.compose_open = false;
+    g_app.repost_sheet_open = false;
+    rebuild_overlay();
+}
+
+static void on_close_settings(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.settings_open = false;
+    rebuild_overlay();
+}
+
+static void on_toggle_data_saver(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.data_saver = !g_app.data_saver;
+    g_app.settings_open = false;
+    render_feed(NULL);
+    rebuild_overlay();
+}
+
+static void on_sign_out(Rid btn, void *u) {
+    (void)btn; (void)u;
+    remove(g_app.paths.session_path);
+    memset(&g_app.session, 0, sizeof(g_app.session));
+    g_app.settings_open = false;
+    update_left_header();
+    update_status("Signed out");
+    rebuild_overlay();
+}
+
+static void on_discover_done_ui(void *u) { (void)u; update_status("Query IDs refreshed"); }
+static void on_discover_failed_ui(void *u) { (void)u; update_status("Query ID refresh failed"); }
+
+static void discover_worker(void *u) {
+    (void)u;
+    bool ok = x_graphql_discover_ids(g_app.http, &g_app.gql);
+    if (ok) x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+    Rtask_post(ok ? on_discover_done_ui : on_discover_failed_ui, NULL);
+}
+
+static void on_refresh_ids(Rid btn, void *u) {
+    (void)btn; (void)u;
+    update_status("Refreshing query IDs...");
+    g_app.settings_open = false;
+    rebuild_overlay();
+    Rtask_run_async(discover_worker, NULL);
+}
+
+static void on_settings_import_curl(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.settings_open = false;
+    rebuild_overlay();
+    on_paste_curl(R_INVALID_ID, NULL, NULL);
+}
+
+/* --- Stage Helpers & Native Search/Explore --- */
+static void ensure_feed_stage(void) {
+    if (g_app.stage_mode == STAGE_FEED) return;
+    g_app.stage_mode = STAGE_FEED;
+    Rwidget_clear_children(g_app.main_stage);
+    g_app.feed_scroll = Rwidget_create(R_WIDGET_SCROLL_BOX);
+    Rslot_set_fill(g_app.feed_scroll, 1.0f);
+    g_app.feed_list = Rwidget_create(R_WIDGET_VBOX);
+    Rpanel_set_spacing(g_app.feed_list, 0);
+    Rslot_set_padding(g_app.feed_list, 0, 92, 0, 96);
+    Rwidget_add_child(g_app.feed_scroll, g_app.feed_list);
+    Rwidget_add_child(g_app.main_stage, g_app.feed_scroll);
+    rebuild_overlay();
+}
+
+static void show_webview_stage(const char *url, const char *label) {
+    if (!Rsystem_web_view_is_supported()) { update_status("WebView2 unavailable"); return; }
+    g_app.stage_mode = STAGE_WEBVIEW;
+    Rwidget_clear_children(g_app.compose_host);
+    Rwidget_clear_children(g_app.main_stage);
+    Rid wv = Rsystem_web_view_create();
+    Rslot_set_fill(wv, 1.0f);
+    Rsystem_web_view_load_url(wv, url);
+    Rwidget_add_child(g_app.main_stage, wv);
+    update_status(label);
+}
+
+static void on_load_more_clicked(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.visible_limit += 30;
+    if (g_app.visible_limit > 120) g_app.visible_limit = 120;
+    trigger_sync(true);
+}
+
+static void render_tweet_cards(const XTimelinePage *page, bool show_load_more, size_t full_idx) {
+    if (page->count == 0) {
+        Rid hint = Rlabel_create("No posts found.");
+        Rslot_set_padding(hint, 16, 16, 16, 16);
+        Rwidget_add_child(g_app.feed_list, hint);
+        return;
+    }
+
+    for (size_t i = 0; i < page->count && i < 128; ++i) {
+        const XTweet *t = &page->tweets[i];
+        g_cards[i].gen = g_app.render_gen;
+        g_cards[i].idx = i;
+        g_cards[i].expanded = false;
+
+        Rid outer = Rwidget_create(R_WIDGET_VBOX);
+        Rpanel_set_spacing(outer, 4);
+        Rslot_set_padding(outer, 14, 12, 14, 10);
+        if (i < 10) Rwidget_set_transition(outer, R_TRANSITION_FLY_UP, 0.02f * (float)i);
+
+        if (t->reposted_by[0]) {
+            Rid rt_row = Rwidget_create(R_WIDGET_HBOX);
+            Rpanel_set_spacing(rt_row, 6);
+            Rid rtic = Rwidget_create(R_WIDGET_IMAGE);
+            Rimage_set_texture(rtic, g_app.ic_repost);
+            Rwidget_add_child(rt_row, rtic);
+            char rtl[96]; snprintf(rtl, sizeof(rtl), "@%s reposted", t->reposted_by);
+            Rwidget_add_child(rt_row, Rlabel_create(rtl));
+            Rwidget_add_child(outer, rt_row);
+        }
+
+        Rid row = Rwidget_create(R_WIDGET_HBOX);
+        Rpanel_set_spacing(row, 10);
+        Rwidget_add_child(outer, row);
+
+        /* Circular 40x40 avatar (tap to open profile) */
+        Rid avatar_btn = Rbutton_create("");
+        Rslot_set_valign(avatar_btn, R_VALIGN_TOP);
+        Rid avatar = Rwidget_create(R_WIDGET_IMAGE);
+        Rwidget_add_child(avatar_btn, avatar);
+        Rbutton_set_clicked_callback(avatar_btn, on_profile_clicked, &g_cards[i]);
+        Rwidget_add_child(row, avatar_btn);
+        if (t->author_avatar_url[0]) {
+            MediaJob *aj = (MediaJob *)calloc(1, sizeof(MediaJob));
+            if (aj) {
+                aj->kind = MJOB_AVATAR; aj->gen = g_app.render_gen; aj->target = avatar;
+                snprintf(aj->url, sizeof(aj->url), "%s", t->author_avatar_url);
+                media_pool_push(aj);
+            }
+        }
+
+        Rid col = Rwidget_create(R_WIDGET_VBOX);
+        Rpanel_set_spacing(col, 6);
+        Rslot_set_fill(col, 1.0f);
+        Rwidget_add_child(row, col);
+
+        /* X-style hierarchy: Bright Display Name + Verified Badge + Muted @handle · 49m */
+        Rid hdr_row = Rwidget_create(R_WIDGET_HBOX);
+        Rpanel_set_spacing(hdr_row, 5);
+        Rslot_set_valign(hdr_row, R_VALIGN_CENTER);
+
+        const char *dname = t->author_name[0] ? t->author_name : t->author_handle;
+        Rid name_lbl = make_bold_label(dname);
+        Rwidget_add_child(hdr_row, name_lbl);
+
+        if (t->author_verified && g_app.ic_verified != R_INVALID_ID) {
+            Rid vbadge = Rwidget_create(R_WIDGET_IMAGE);
+            Rimage_set_texture(vbadge, g_app.ic_verified);
+            Rwidget_add_child(hdr_row, vbadge);
+        }
+
+        char rel[32], meta[128];
+        format_short_time(t->created_at, rel, sizeof(rel));
+        snprintf(meta, sizeof(meta), "@%s · %s", t->author_handle, rel);
+        Rid meta_lbl = Rlabel_create(meta);
+        Rwidget_set_color(meta_lbl, R_COLOR_TEXT, 0.45f, 0.48f, 0.51f, 1.0f);
+        Rwidget_add_child(hdr_row, meta_lbl);
+
+        Rwidget_add_child(col, hdr_row);
+
+        char wrapped[4608], preview[512];
+        wrap_text(t->text, wrapped, sizeof(wrapped), 43);
+        bool trunc = (i != full_idx) && make_preview(wrapped, preview, sizeof(preview), 5, 220);
+
+        /* The whole card is tappable: opens the full Post Detail + Replies thread */
+        Rid body_col = Rwidget_create(R_WIDGET_VBOX);
+        Rpanel_set_spacing(body_col, 2);
+        g_cards[i].body_label = Rlabel_create(trunc ? preview : wrapped);
+        Rlabel_set_wrap(g_cards[i].body_label, 1);
+        Rwidget_add_child(body_col, g_cards[i].body_label);
+        if (trunc) {
+            Rid sm = Rlabel_create("Show more");
+            Rwidget_set_color(sm, R_COLOR_TEXT, 0.114f, 0.608f, 0.941f, 1.0f);
+            Rwidget_add_child(body_col, sm);
+        }
+        Rwidget_add_child(col, body_col);
+
+        if (i == full_idx) {
+            char ft[64], vw[24], meta2[128];
+            format_full_time(t->created_at, ft, sizeof(ft));
+            format_views_exact(t->view_count, vw, sizeof(vw));
+            if (vw[0]) snprintf(meta2, sizeof(meta2), "%s · %s Views", ft, vw);
+            else       snprintf(meta2, sizeof(meta2), "%s", ft);
+            Rid ml2 = Rlabel_create(meta2);
+            Rwidget_set_color(ml2, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+            Rslot_set_padding(ml2, 0, 2, 0, 2);
+            Rwidget_add_child(col, ml2);
+        }
+
+        if (t->quoted_text[0]) {
+            Rid qbox = Rwidget_create(R_WIDGET_BORDER);
+            Rwidget_set_color(qbox, R_COLOR_PANEL, 0.04f, 0.06f, 0.08f, 0.72f);
+            Rwidget_set_color(qbox, R_COLOR_BORDER, 0.35f, 0.40f, 0.45f, 0.65f);
+            Rid qcol = Rwidget_create(R_WIDGET_VBOX);
+            Rpanel_set_spacing(qcol, 5);
+            Rslot_set_padding(qcol, 12, 10, 12, 10);
+            Rwidget_add_child(qbox, qcol);
+
+            Rid qhdr = Rwidget_create(R_WIDGET_HBOX);
+            Rpanel_set_spacing(qhdr, 5);
+            Rslot_set_valign(qhdr, R_VALIGN_CENTER);
+            if (t->quoted_avatar_url[0]) {
+                Rid qav = Rwidget_create(R_WIDGET_IMAGE);
+                Rwidget_add_child(qhdr, qav);
+                MediaJob *qaj = (MediaJob *)calloc(1, sizeof(MediaJob));
+                if (qaj) {
+                    qaj->kind = MJOB_AVATAR; qaj->avatar_px = 18;
+                    qaj->gen = g_app.render_gen; qaj->target = qav;
+                    snprintf(qaj->url, sizeof(qaj->url), "%s", t->quoted_avatar_url);
+                    media_pool_push(qaj);
+                }
+            }
+            Rid qn = make_bold_label(t->quoted_author_name[0] ? t->quoted_author_name : t->quoted_author_handle);
+            Rwidget_add_child(qhdr, qn);
+            if (t->quoted_verified && g_app.ic_verified != R_INVALID_ID) {
+                Rid qvb = Rwidget_create(R_WIDGET_IMAGE);
+                Rimage_set_texture(qvb, g_app.ic_verified);
+                Rwidget_add_child(qhdr, qvb);
+            }
+            if (t->quoted_author_handle[0]) {
+                char qrel[32] = {0}, qat[112];
+                if (t->quoted_created_at[0]) format_short_time(t->quoted_created_at, qrel, sizeof(qrel));
+                if (qrel[0]) snprintf(qat, sizeof(qat), "@%s · %s", t->quoted_author_handle, qrel);
+                else         snprintf(qat, sizeof(qat), "@%s", t->quoted_author_handle);
+                Rid qh = Rlabel_create(qat);
+                Rwidget_set_color(qh, R_COLOR_TEXT, 0.45f, 0.48f, 0.51f, 1.0f);
+                Rwidget_add_child(qhdr, qh);
+            }
+            Rwidget_add_child(qcol, qhdr);
+
+            char qw[1280]; wrap_text(t->quoted_text, qw, sizeof(qw), 38);
+            Rid ql = Rlabel_create(qw);
+            Rlabel_set_wrap(ql, 1);
+            Rwidget_set_color(ql, R_COLOR_TEXT, 0.86f, 0.88f, 0.90f, 1.0f);
+            Rwidget_add_child(qcol, ql);
+
+            Rid qbtn = Rbutton_create("");
+            Rwidget_add_child(qbtn, qbox);
+            Rbutton_set_clicked_callback(qbtn, on_open_quote_clicked, &g_cards[i]);
+            Rwidget_add_child(col, qbtn);
+        }
+
+        /* Integrated Blurred Media Preview + Centered "Load image" Overlay + Size Badge */
+        if (t->media_type != X_MEDIA_NONE && t->media_url[0]) {
+            Rid slot = Rwidget_create(R_WIDGET_VBOX);
+            Rslot_set_fill(slot, 1.0f);
+            g_cards[i].media_slot = slot;
+            Rwidget_add_child(col, slot);
+
+            if (g_app.data_saver) {
+                Rid ov = Rwidget_create(R_WIDGET_OVERLAY);
+                Rid blur_img = Rwidget_create(R_WIDGET_IMAGE);
+                Rimage_set_stretch(blur_img, R_STRETCH_FIT);
+                Rslot_set_fill(blur_img, 1.0f);
+                Rwidget_add_child(ov, blur_img);
+
+                Rid load_btn = make_icon_button(
+                    t->media_type == X_MEDIA_VIDEO ? g_app.ic_video : g_app.ic_image,
+                    t->media_type == X_MEDIA_VIDEO ? "Load video" : "Load image",
+                    on_load_media_clicked, &g_cards[i]
+                );
+                Rslot_set_halign(load_btn, R_HALIGN_CENTER);
+                Rslot_set_valign(load_btn, R_VALIGN_CENTER);
+                Rwidget_add_child(ov, load_btn);
+
+                Rid sz_lbl = Rlabel_create("...");
+                Rslot_set_halign(sz_lbl, R_HALIGN_LEFT);
+                Rslot_set_valign(sz_lbl, R_VALIGN_BOTTOM);
+                Rslot_set_padding(sz_lbl, 8, 0, 0, 8);
+                Rwidget_add_child(ov, sz_lbl);
+
+                Rwidget_add_child(slot, ov);
+
+                MediaJob *bj = (MediaJob *)calloc(1, sizeof(MediaJob));
+                if (bj) {
+                    bj->kind = MJOB_BLUR_PREVIEW;
+                    bj->gen = g_app.render_gen;
+                    bj->target = blur_img;
+                    bj->size_badge = sz_lbl;
+                    bj->is_video = (t->media_type == X_MEDIA_VIDEO);
+                    snprintf(bj->url, sizeof(bj->url), "%s", t->media_url);
+                    media_pool_push(bj);
+                }
+            } else {
+                MediaJob *fj = (MediaJob *)calloc(1, sizeof(MediaJob));
+                if (fj) {
+                    fj->kind = MJOB_FULL_MEDIA;
+                    fj->gen = g_app.render_gen;
+                    fj->target = slot;
+                    fj->idx = i;
+                    fj->openable = true;
+                    fj->is_video = (t->media_type == X_MEDIA_VIDEO);
+                    snprintf(fj->url, sizeof(fj->url), "%s", t->media_url);
+                    media_pool_push(fj);
+                }
+            }
+        }
+
+        char cr[16], crt[16], cl[16], cv[16];
+        format_count(t->reply_count, cr, sizeof(cr));
+        format_count(t->retweet_count, crt, sizeof(crt));
+        format_count(t->like_count, cl, sizeof(cl));
+        format_count(t->view_count, cv, sizeof(cv));
+
+        Rid acts = Rwidget_create(R_WIDGET_HBOX);
+        Rpanel_set_spacing(acts, 0); Rslot_set_padding(acts, 0, 4, 0, 0);
+        Rslot_set_valign(acts, R_VALIGN_CENTER);
+        add_action_slot(acts, make_icon_button_ex(g_app.ic_reply, cr, on_reply_clicked, &g_cards[i], NULL, NULL));
+        add_action_slot(acts, make_icon_button_ex(t->retweeted ? g_app.ic_repost_on : g_app.ic_repost, crt, on_repost_clicked, &g_cards[i], &g_cards[i].repost_img, &g_cards[i].repost_lbl));
+        add_action_slot(acts, make_icon_button_ex(t->favorited ? g_app.ic_heart_on : g_app.ic_heart, cl, on_like_clicked, &g_cards[i], &g_cards[i].like_img, &g_cards[i].like_lbl));
+        if (cv[0]) {
+            Rid vrow = Rwidget_create(R_WIDGET_HBOX); Rpanel_set_spacing(vrow, 4); Rslot_set_valign(vrow, R_VALIGN_CENTER);
+            Rid vi = Rwidget_create(R_WIDGET_IMAGE); Rimage_set_texture(vi, g_app.ic_views);
+            Rid vl = Rlabel_create(cv); Rwidget_set_color(vl, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+            Rwidget_add_child(vrow, vi); Rwidget_add_child(vrow, vl);
+            add_action_slot(acts, vrow);
+        }
+        add_action_slot(acts, make_icon_button_ex(t->bookmarked ? g_app.ic_bookmark_on : g_app.ic_bookmark, "", on_bookmark_clicked, &g_cards[i], &g_cards[i].bmark_img, NULL));
+        add_action_slot(acts, make_icon_button_ex(g_app.ic_share, "", on_share_clicked, &g_cards[i], NULL, NULL));
+        Rwidget_add_child(col, acts);
+
+        Rid card_btn = Rbutton_create("");
+        Rwidget_add_child(card_btn, outer);
+        Rbutton_set_clicked_callback(card_btn, on_open_tweet_detail, &g_cards[i]);
+        Rwidget_add_child(g_app.feed_list, card_btn);
+        Rid sep = Rwidget_create(R_WIDGET_BORDER);
+        Rslot_set_padding(sep, 0, 0, 0, 1);
+        Rwidget_add_child(g_app.feed_list, sep);
+
+        if (i == full_idx) {
+            Rid sort_row = Rwidget_create(R_WIDGET_HBOX);
+            Rpanel_set_spacing(sort_row, 8);
+            Rslot_set_padding(sort_row, 14, 6, 14, 8);
+            Rid rel_btn = Rbutton_create("Relevant ⌄");
+            Rwidget_set_color(rel_btn, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+            Rwidget_add_child(sort_row, rel_btn);
+            Rid sp2 = Rlabel_create(""); Rslot_set_fill(sp2, 1.0f); Rwidget_add_child(sort_row, sp2);
+            Rid vq2 = Rbutton_create("View quotes ›");
+            Rwidget_set_color(vq2, R_COLOR_TEXT, 0.114f, 0.608f, 0.941f, 1.0f);
+            Rbutton_set_clicked_callback(vq2, on_view_quotes_clicked, NULL);
+            Rwidget_add_child(sort_row, vq2);
+            Rwidget_add_child(g_app.feed_list, sort_row);
+        }
+    }
+
+    if (show_load_more) {
+        Rid more = Rbutton_create("Load older posts");
+        Rslot_set_padding(more, 14, 12, 14, 12);
+        Rbutton_set_clicked_callback(more, on_load_more_clicked, NULL);
+        Rwidget_add_child(g_app.feed_list, more);
+    }
+}
+
+static void render_page_into_feed_list(const XTimelinePage *page, bool show_load_more) {
+    Rwidget_clear_children(g_app.feed_list);
+    render_tweet_cards(page, show_load_more, SIZE_MAX);
+}
+
+static void render_feed(const char *filter_text) {
+    ensure_feed_stage();
+    g_app.render_gen++;
+    x_timeline_page_free(&g_app.current_page);
+    if (!g_app.store) return;
+    x_store_load_timeline(g_app.store, g_app.active_feed, filter_text,
+                          g_app.visible_limit, &g_app.current_page);
+    render_page_into_feed_list(&g_app.current_page, (!filter_text || !filter_text[0]));
+}
+
+/* --- Live Search (SQLite + X SearchTimeline) --- */
+typedef struct SearchJob {
+    char          query[256];
+    XTimelinePage page;
+    int           http_status;
+    bool          ok;
+} SearchJob;
+
+static void on_search_done_ui(void *user) {
+    SearchJob *sj = (SearchJob *)user;
+    update_loading(false);
+    if (sj->ok && sj->page.count > 0) {
+        g_app.render_gen++;
+        x_timeline_page_free(&g_app.current_page);
+        g_app.current_page = sj->page;
+        sj->page.tweets = NULL;
+        render_page_into_feed_list(&g_app.current_page, false);
+        char msg[96]; snprintf(msg, sizeof(msg), "Live results: %zu", g_app.current_page.count);
+        update_status(msg);
+    } else {
+        char msg[96]; snprintf(msg, sizeof(msg), "Showing local matches (HTTP %d)", sj->http_status);
+        update_status(msg);
+    }
+    x_timeline_page_free(&sj->page);
+    free(sj);
+}
+
+static void search_worker(void *user) {
+    SearchJob *sj = (SearchJob *)user;
+    if (!g_app.tx_state.initialized)
+        x_tx_id_bootstrap(g_app.http, g_app.paths.tx_cache_path, &g_app.tx_state);
+    if (!g_app.gql.search_timeline_id[0]) {
+        if (x_graphql_discover_ids(g_app.http, &g_app.gql))
+            x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+    }
+    sj->ok = x_graphql_search_tweets(g_app.http, &g_app.gql, &g_app.session,
+                                     &g_app.tx_state, sj->query, &sj->page, &sj->http_status);
+    Rtask_post(on_search_done_ui, sj);
+}
+
+
+/* --- Post Detail + Live Replies Thread + View Quotes --- */
+typedef struct ThreadJob {
+    char          tweet_id[32];
+    XTweet        focal;
+    XTimelinePage replies;
+    int           http_status;
+    bool          ok;
+} ThreadJob;
+
+static void on_view_quotes_clicked(Rid btn, void *u) {
+    (void)btn; (void)u;
+    if (!g_app.detail_tweet.id[0]) return;
+    char q[96]; snprintf(q, sizeof(q), "quoted_tweet_id:%s", g_app.detail_tweet.id);
+    update_status("Loading quotes...");
+    SearchJob *sj = (SearchJob *)calloc(1, sizeof(SearchJob));
+    if (sj) { snprintf(sj->query, sizeof(sj->query), "%s", q); Rtask_run_async(search_worker, sj); }
+}
+
+static void on_thread_back(Rid btn, void *u) {
+    (void)btn; (void)u;
+    set_top_bar_visible(true);
+    render_feed(NULL);
+}
+
+static void on_thread_done_ui(void *user) {
+    ThreadJob *tj = (ThreadJob *)user;
+    ensure_feed_stage();
+    g_app.render_gen++;
+    Rwidget_clear_children(g_app.feed_list);
+
+    /* Top bar: <- Post */
+    Rid hdr = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(hdr, 8);
+    Rslot_set_padding(hdr, 12, 8, 12, 8);
+    Rwidget_add_child(hdr, make_icon_button(g_app.ic_back, "Post", on_thread_back, NULL));
+    Rwidget_add_child(g_app.feed_list, hdr);
+
+    /* Focal post (untruncated) + replies, with the same card layout as the feed */
+    XTimelinePage combined = {0};
+    combined.count = 1 + tj->replies.count;
+    combined.tweets = (XTweet *)calloc(combined.count, sizeof(XTweet));
+    if (combined.tweets) {
+        combined.tweets[0] = tj->focal.id[0] ? tj->focal : g_app.detail_tweet;
+        for (size_t i = 0; i < tj->replies.count; ++i) combined.tweets[1 + i] = tj->replies.tweets[i];
+        x_timeline_page_free(&g_app.current_page);
+        g_app.current_page = combined;
+        render_tweet_cards(&g_app.current_page, false, 0);
+    }
+    update_status("");
+    update_loading(false);
+    x_timeline_page_free(&tj->replies);
+    free(tj);
+}
+
+static void thread_worker(void *user) {
+    ThreadJob *tj = (ThreadJob *)user;
+    if (!g_app.tx_state.initialized) x_tx_id_bootstrap(g_app.http, g_app.paths.tx_cache_path, &g_app.tx_state);
+    if (!g_app.gql.tweet_detail_id[0]) {
+        if (x_graphql_discover_ids(g_app.http, &g_app.gql))
+            x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+    }
+    tj->ok = x_graphql_fetch_thread(g_app.http, &g_app.gql, &g_app.session, &g_app.tx_state,
+                                    tj->tweet_id, &tj->focal, &tj->replies, &tj->http_status);
+    Rtask_post(on_thread_done_ui, tj);
+}
+
+static void on_open_tweet_detail(Rid btn, void *user) {
+    (void)btn;
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    g_app.detail_tweet = g_app.current_page.tweets[c->idx];
+    set_top_bar_visible(false);
+    update_loading(true);
+    update_status("");
+    ThreadJob *tj = (ThreadJob *)calloc(1, sizeof(ThreadJob));
+    if (tj) { snprintf(tj->tweet_id, sizeof(tj->tweet_id), "%s", g_app.detail_tweet.id); Rtask_run_async(thread_worker, tj); }
+}
+
+static void on_open_quote_clicked(Rid btn, void *user) {
+    (void)btn;
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    const XTweet *t = &g_app.current_page.tweets[c->idx];
+    if (!t->quoted_tweet_id[0]) return;
+
+    memset(&g_app.detail_tweet, 0, sizeof(g_app.detail_tweet));
+    snprintf(g_app.detail_tweet.id, sizeof(g_app.detail_tweet.id), "%s", t->quoted_tweet_id);
+    snprintf(g_app.detail_tweet.author_handle, sizeof(g_app.detail_tweet.author_handle), "%s", t->quoted_author_handle);
+    snprintf(g_app.detail_tweet.author_name, sizeof(g_app.detail_tweet.author_name), "%s", t->quoted_author_name);
+    snprintf(g_app.detail_tweet.author_avatar_url, sizeof(g_app.detail_tweet.author_avatar_url), "%s", t->quoted_avatar_url);
+    snprintf(g_app.detail_tweet.text, sizeof(g_app.detail_tweet.text), "%s", t->quoted_text);
+    snprintf(g_app.detail_tweet.created_at, sizeof(g_app.detail_tweet.created_at), "%s", t->quoted_created_at);
+    g_app.detail_tweet.author_verified = t->quoted_verified;
+
+    set_top_bar_visible(false);
+    update_loading(true);
+    update_status("");
+    ThreadJob *tj = (ThreadJob *)calloc(1, sizeof(ThreadJob));
+    if (tj) {
+        snprintf(tj->tweet_id, sizeof(tj->tweet_id), "%s", t->quoted_tweet_id);
+        Rtask_run_async(thread_worker, tj);
+    }
+}
+
+/* --- User Profile (header + Posts/Replies/Media/Likes) --- */
+typedef struct ProfileJob {
+    char          handle[64];
+    char          fallback_id[32];
+    char          fallback_name[128];
+    char          fallback_avatar[256];
+    int           tab;
+    bool          needs_op;
+    XUserProfile  profile;
+    XTimelinePage tweets;
+    int           profile_status;
+    int           tweets_status;
+    bool          profile_ok;
+    bool          tweets_ok;
+} ProfileJob;
+
+static char g_profile_handle[64];
+static char g_profile_id[32];
+static char g_profile_name[128];
+static char g_profile_avatar[256];
+static bool g_profile_following;
+static bool g_profile_is_self;
+static Rid  g_follow_lbl = R_INVALID_ID;
+
+static void open_profile_tab(int tab);
+static void on_profile_follow(Rid btn, void *u);
+
+static void on_profile_tab(Rid btn, void *u) {
+    (void)btn;
+    open_profile_tab((int)(intptr_t)u);
+}
+
+static void on_profile_back(Rid btn, void *u) {
+    (void)btn; (void)u;
+    set_top_bar_visible(true);
+    render_feed(NULL);
+}
+
+static void on_profile_done_ui(void *user) {
+    ProfileJob *pj = (ProfileJob *)user;
+    ensure_feed_stage();
+    g_app.render_gen++;
+    update_loading(false);
+    Rwidget_clear_children(g_app.feed_list);
+
+    if (!pj->profile_ok) {
+        char msg[192];
+        if (!g_app.session.valid)
+            snprintf(msg, sizeof(msg), "Import a session first (top-left Import).");
+        else if (!g_app.gql.user_by_screen_name_id[0])
+            snprintf(msg, sizeof(msg), "Profile query id missing (HTTP %d). Copy a UserByScreenName request from x.com as cURL and Import.", pj->profile_status);
+        else
+            snprintf(msg, sizeof(msg), "Profile unavailable (HTTP %d)", pj->profile_status);
+        Rid err = Rlabel_create(msg); Rslot_set_padding(err, 16, 16, 16, 16);
+        Rwidget_add_child(g_app.feed_list, err);
+        x_timeline_page_free(&pj->tweets);
+        free(pj);
+        return;
+    }
+
+    /* Remember who this profile is, for tab switches */
+    if (pj->profile.handle[0]) snprintf(g_profile_handle, sizeof(g_profile_handle), "%s", pj->profile.handle);
+    if (pj->profile.id[0])     snprintf(g_profile_id, sizeof(g_profile_id), "%s", pj->profile.id);
+    if (pj->profile.name[0])   snprintf(g_profile_name, sizeof(g_profile_name), "%s", pj->profile.name);
+    if (pj->profile.avatar_url[0]) snprintf(g_profile_avatar, sizeof(g_profile_avatar), "%s", pj->profile.avatar_url);
+
+    /* Top bar */
+    Rid top = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(top, 8); Rslot_set_padding(top, 10, 8, 10, 8); Rslot_set_valign(top, R_VALIGN_CENTER);
+    Rwidget_add_child(top, make_icon_button(g_app.ic_back, "Back", on_profile_back, NULL));
+    Rid sp = Rlabel_create(""); Rslot_set_fill(sp, 1.0f); Rwidget_add_child(top, sp);
+    char at[96]; snprintf(at, sizeof(at), "@%s", pj->profile.handle);
+    Rid ttl = Rlabel_create(at); Rwidget_set_color(ttl, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+    Rwidget_add_child(top, ttl);
+    Rwidget_add_child(g_app.feed_list, top);
+
+    /* Profile header */
+    Rid hero = Rwidget_create(R_WIDGET_VBOX);
+    Rpanel_set_spacing(hero, 8);
+    Rslot_set_padding(hero, 14, 2, 14, 12);
+
+    Rid av = Rwidget_create(R_WIDGET_IMAGE);
+    Rwidget_add_child(hero, av);
+    if (pj->profile.avatar_url[0]) {
+        MediaJob *aj = (MediaJob *)calloc(1, sizeof(MediaJob));
+        if (aj) {
+            aj->kind = MJOB_AVATAR; aj->avatar_px = 72; aj->gen = g_app.render_gen; aj->target = av;
+            snprintf(aj->url, sizeof(aj->url), "%s", pj->profile.avatar_url);
+            media_pool_push(aj);
+        }
+    }
+
+    Rid nmr = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(nmr, 5); Rslot_set_valign(nmr, R_VALIGN_CENTER);
+    Rwidget_add_child(nmr, make_bold_label(pj->profile.name[0] ? pj->profile.name : pj->profile.handle));
+    if (pj->profile.verified && g_app.ic_verified != R_INVALID_ID) {
+        Rid vb = Rwidget_create(R_WIDGET_IMAGE); Rimage_set_texture(vb, g_app.ic_verified);
+        Rwidget_add_child(nmr, vb);
+    }
+    Rwidget_add_child(hero, nmr);
+
+    char hd[96]; snprintf(hd, sizeof(hd), "@%s", pj->profile.handle);
+    Rid hl = Rlabel_create(hd); Rwidget_set_color(hl, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+    Rwidget_add_child(hero, hl);
+
+    if (pj->profile.bio[0]) {
+        char bw[1024]; wrap_text(pj->profile.bio, bw, sizeof(bw), 46);
+        Rid bl = Rlabel_create(bw);
+        Rlabel_set_wrap(bl, 1);
+        Rwidget_add_child(hero, bl);
+    }
+
+    char meta[320] = {0};
+    if (pj->profile.location[0]) snprintf(meta, sizeof(meta), "%s", pj->profile.location);
+    if (pj->profile.joined[0]) {
+        size_t ml = strlen(meta);
+        snprintf(meta + ml, sizeof(meta) - ml, "%sJoined %s", ml ? "  ·  " : "", pj->profile.joined);
+    }
+    if (meta[0]) {
+        Rid ml = Rlabel_create(meta); Rwidget_set_color(ml, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+        Rwidget_add_child(hero, ml);
+    }
+
+    char f1[16], f2[16];
+    format_count(pj->profile.following, f1, sizeof(f1));
+    format_count(pj->profile.followers, f2, sizeof(f2));
+    if (!f1[0]) snprintf(f1, sizeof(f1), "0");
+    if (!f2[0]) snprintf(f2, sizeof(f2), "0");
+    char counts[128]; snprintf(counts, sizeof(counts), "%s Following    %s Followers", f1, f2);
+
+    Rid counts_row = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(counts_row, 8);
+    Rslot_set_valign(counts_row, R_VALIGN_CENTER);
+    Rid cl = Rlabel_create(counts);
+    Rwidget_set_color(cl, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+    Rslot_set_fill(cl, 1.0f);
+    Rwidget_add_child(counts_row, cl);
+
+    if (g_profile_id[0]) {
+        bool self = g_profile_is_self;
+        bool solid = (!self && !g_profile_following);
+        Rid pill = Rwidget_create(R_WIDGET_BORDER);
+        Rborder_set_corner_radius(pill, 16, 16, 16, 16);
+        Rwidget_set_color(pill, R_COLOR_PANEL,
+                          solid ? 0.94f : 0.0f, solid ? 0.95f : 0.0f,
+                          solid ? 0.96f : 0.0f, solid ? 1.0f : 0.0f);
+        Rwidget_set_color(pill, R_COLOR_BORDER, 1.0f, 1.0f, 1.0f, solid ? 0.0f : 0.35f);
+        const char *lbl = self ? "Edit profile" : (g_profile_following ? "Following" : "Follow");
+        Rid fbtn = Rbutton_create(lbl);
+        g_follow_lbl = fbtn;
+        Rwidget_set_color(fbtn, R_COLOR_TEXT,
+                          solid ? 0.06f : 0.94f,
+                          solid ? 0.07f : 0.95f,
+                          solid ? 0.08f : 0.96f, 1.0f);
+        Rslot_set_padding(fbtn, 12, 2, 12, 2);
+        Rbutton_set_clicked_callback(fbtn, self ? on_open_edit_profile : on_profile_follow, NULL);
+        Rwidget_add_child(pill, fbtn);
+        Rwidget_add_child(counts_row, pill);
+    }
+    Rwidget_add_child(hero, counts_row);
+
+    Rwidget_add_child(g_app.feed_list, hero);
+
+    /* Posts / Replies / Media / Likes */
+    Rid tab_row = Rwidget_create(R_WIDGET_HBOX);
+    Rslot_set_padding(tab_row, 6, 4, 6, 0);
+    const char *tab_names[4] = { "Posts", "Replies", "Media", "Likes" };
+    for (int ti = 0; ti < 4; ++ti) {
+        Rid tb = Rbutton_create(tab_names[ti]);
+        Rslot_set_fill(tb, 1.0f);
+        Rwidget_set_color(tb, R_COLOR_TEXT,
+                          ti == pj->tab ? 0.114f : 0.48f,
+                          ti == pj->tab ? 0.608f : 0.51f,
+                          ti == pj->tab ? 0.941f : 0.54f, 1.0f);
+        Rbutton_set_clicked_callback(tb, on_profile_tab, (void *)(intptr_t)ti);
+        Rwidget_add_child(tab_row, tb);
+    }
+    Rwidget_add_child(g_app.feed_list, tab_row);
+    Rid sep = Rwidget_create(R_WIDGET_BORDER); Rslot_set_padding(sep, 0, 0, 0, 1);
+    Rwidget_add_child(g_app.feed_list, sep);
+
+    /* User tweets */
+    x_timeline_page_free(&g_app.current_page);
+    g_app.current_page = pj->tweets;
+    pj->tweets.tweets = NULL;
+    if (g_app.current_page.count > 0) {
+        render_tweet_cards(&g_app.current_page, false, SIZE_MAX);
+    } else {
+        char msg[192];
+        if (pj->needs_op) {
+            if (pj->tab == 3)
+                snprintf(msg, sizeof(msg), "Likes needs the Likes query id - import a Likes cURL in Settings.");
+            else
+                snprintf(msg, sizeof(msg), "This tab needs the SearchTimeline query id - import a SearchTimeline cURL in Settings.");
+        } else {
+            snprintf(msg, sizeof(msg), "No posts available (HTTP %d)", pj->tweets_status);
+        }
+        Rid nl = Rlabel_create(msg); Rslot_set_padding(nl, 16, 16, 16, 16);
+        Rwidget_add_child(g_app.feed_list, nl);
+    }
+    update_status("");
+    x_timeline_page_free(&pj->tweets);
+    free(pj);
+}
+
+static void profile_worker(void *user) {
+    ProfileJob *pj = (ProfileJob *)user;
+    if (!g_app.tx_state.initialized) x_tx_id_bootstrap(g_app.http, g_app.paths.tx_cache_path, &g_app.tx_state);
+    if (!g_app.gql.user_by_screen_name_id[0] || !g_app.gql.user_tweets_id[0] || !g_app.gql.search_timeline_id[0]) {
+        if (x_graphql_discover_ids(g_app.http, &g_app.gql))
+            x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+    }
+
+    if (g_app.gql.user_by_screen_name_id[0]) {
+        pj->profile_ok = x_graphql_fetch_profile(g_app.http, &g_app.gql, &g_app.session,
+                                                 &g_app.tx_state, pj->handle, &pj->profile, &pj->profile_status);
+    }
+
+    /* Fallback: the tapped post already carries the author's id, name and avatar */
+    if (!pj->profile_ok && pj->fallback_id[0]) {
+        snprintf(pj->profile.id, sizeof(pj->profile.id), "%s", pj->fallback_id);
+        snprintf(pj->profile.handle, sizeof(pj->profile.handle), "%s", pj->handle);
+        snprintf(pj->profile.name, sizeof(pj->profile.name), "%s", pj->fallback_name);
+        snprintf(pj->profile.avatar_url, sizeof(pj->profile.avatar_url), "%s", pj->fallback_avatar);
+        pj->profile_ok = true;
+    }
+
+    if (pj->profile_ok && pj->profile.id[0]) {
+        char q[160];
+        switch (pj->tab) {
+            case 0:
+                if (g_app.gql.user_tweets_id[0]) {
+                    pj->tweets_ok = x_graphql_fetch_user_tweets(g_app.http, &g_app.gql, &g_app.session,
+                                                                &g_app.tx_state, pj->profile.id, &pj->tweets, &pj->tweets_status);
+                }
+                if (!pj->tweets_ok && g_app.gql.search_timeline_id[0]) {
+                    snprintf(q, sizeof(q), "from:%s", pj->handle);
+                    pj->tweets_ok = x_graphql_search_tweets(g_app.http, &g_app.gql, &g_app.session,
+                                                            &g_app.tx_state, q, &pj->tweets, &pj->tweets_status);
+                }
+                break;
+            case 1:
+                if (g_app.gql.search_timeline_id[0]) {
+                    snprintf(q, sizeof(q), "from:%s filter:replies", pj->handle);
+                    pj->tweets_ok = x_graphql_search_tweets(g_app.http, &g_app.gql, &g_app.session,
+                                                            &g_app.tx_state, q, &pj->tweets, &pj->tweets_status);
+                } else {
+                    pj->needs_op = true;
+                }
+                break;
+            case 2:
+                if (g_app.gql.search_timeline_id[0]) {
+                    snprintf(q, sizeof(q), "from:%s filter:media", pj->handle);
+                    pj->tweets_ok = x_graphql_search_tweets(g_app.http, &g_app.gql, &g_app.session,
+                                                            &g_app.tx_state, q, &pj->tweets, &pj->tweets_status);
+                } else {
+                    pj->needs_op = true;
+                }
+                break;
+            default:
+                pj->needs_op = true;
+                break;
+        }
+    }
+    Rtask_post(on_profile_done_ui, pj);
+}
+
+static void open_profile_view_from_tweet(const XTweet *t) {
+    if (!t || !t->author_handle[0]) return;
+    g_profile_is_self = false;
+    snprintf(g_profile_handle, sizeof(g_profile_handle), "%s", t->author_handle);
+    snprintf(g_profile_id, sizeof(g_profile_id), "%s", t->author_id);
+    snprintf(g_profile_name, sizeof(g_profile_name), "%s", t->author_name);
+    snprintf(g_profile_avatar, sizeof(g_profile_avatar), "%s", t->author_avatar_url);
+    g_profile_following = false;
+    open_profile_tab(0);
+}
+
+static void open_profile_tab(int tab) {
+    if (!g_profile_handle[0]) return;
+    set_top_bar_visible(false);
+    update_loading(true);
+    update_status("");
+    ProfileJob *pj = (ProfileJob *)calloc(1, sizeof(ProfileJob));
+    if (!pj) return;
+    snprintf(pj->handle, sizeof(pj->handle), "%s", g_profile_handle);
+    snprintf(pj->fallback_id, sizeof(pj->fallback_id), "%s", g_profile_id);
+    snprintf(pj->fallback_name, sizeof(pj->fallback_name), "%s", g_profile_name);
+    snprintf(pj->fallback_avatar, sizeof(pj->fallback_avatar), "%s", g_profile_avatar);
+    pj->tab = tab;
+    Rtask_run_async(profile_worker, pj);
+}
+
+/* --- Follow / Unfollow --- */
+typedef struct FollowJob {
+    char user_id[32];
+    bool do_follow;
+    bool ok;
+    int  http_status;
+} FollowJob;
+
+static void on_follow_done_ui(void *user) {
+    FollowJob *fj = (FollowJob *)user;
+    if (!fj->ok) {
+        g_profile_following = !fj->do_follow;
+        if (g_follow_lbl != R_INVALID_ID)
+            Rbutton_set_text(g_follow_lbl, g_profile_following ? "Following" : "Follow");
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Follow failed (HTTP %d)", fj->http_status);
+        update_status(msg);
+    } else {
+        update_status(fj->do_follow ? "Following" : "Unfollowed");
+    }
+    free(fj);
+}
+
+static void follow_worker(void *user) {
+    FollowJob *fj = (FollowJob *)user;
+    if (!g_app.tx_state.initialized)
+        x_tx_id_bootstrap(g_app.http, g_app.paths.tx_cache_path, &g_app.tx_state);
+    fj->ok = x_graphql_toggle_follow(g_app.http, &g_app.gql, &g_app.session, &g_app.tx_state,
+                                    fj->user_id, fj->do_follow, &fj->http_status);
+    Rtask_post(on_follow_done_ui, fj);
+}
+
+static void on_profile_follow(Rid btn, void *u) {
+    (void)btn; (void)u;
+    if (!g_profile_id[0]) return;
+    if (!g_app.gql.create_friendship_id[0] || !g_app.gql.destroy_friendship_id[0]) {
+        update_status("Follow needs query ids: import a CreateFriendship cURL in Settings");
+        return;
+    }
+    g_profile_following = !g_profile_following;
+    if (g_follow_lbl != R_INVALID_ID)
+        Rbutton_set_text(g_follow_lbl, g_profile_following ? "Following" : "Follow");
+    FollowJob *fj = (FollowJob *)calloc(1, sizeof(FollowJob));
+    if (!fj) return;
+    snprintf(fj->user_id, sizeof(fj->user_id), "%s", g_profile_id);
+    fj->do_follow = g_profile_following;
+    Rtask_run_async(follow_worker, fj);
+}
+
+static void on_profile_clicked(Rid btn, void *user) {
+    (void)btn;
+    CardCtx *c = (CardCtx *)user;
+    if (!c || c->gen != g_app.render_gen || c->idx >= g_app.current_page.count) return;
+    open_profile_view_from_tweet(&g_app.current_page.tweets[c->idx]);
+}
+
+static void on_search_submit(Rid btn, void *u) {
+    (void)btn; (void)u;
+    if (g_app.search_input == R_INVALID_ID) return;
+    const char *q = Rtext_input_get_text(g_app.search_input);
+    if (!q || !q[0]) { render_feed(NULL); return; }
+
+    /* Show instant local cache matches first, then live X search */
+    render_feed(q);
+    if (g_app.session.valid) {
+        update_loading(true);
+        update_status("");
+        SearchJob *sj = (SearchJob *)calloc(1, sizeof(SearchJob));
+        if (sj) { snprintf(sj->query, sizeof(sj->query), "%s", q); Rtask_run_async(search_worker, sj); }
+    }
+}
+
+static void on_explore_tab(Rid btn, void *u) {
+    (void)btn;
+    const char *topic = (const char *)u;
+    if (!topic) return;
+    update_loading(true);
+    update_status("");
+    SearchJob *sj = (SearchJob *)calloc(1, sizeof(SearchJob));
+    if (sj) { snprintf(sj->query, sizeof(sj->query), "%s", topic); Rtask_run_async(search_worker, sj); }
+}
+
+static Rid make_raven_icon(const char *name, int size) {
+    char xml[128];
+    snprintf(xml, sizeof(xml), "<Image Source=\"raven:%s\" Width=\"%d\" Height=\"%d\"/>", name, size, size);
+    return Rwidget_create_from_xml(xml, strlen(xml));
+}
+
+static void on_search_committed(Rid input, const char *text, void *u) {
+    (void)input; (void)text; (void)u;
+    on_search_submit(input, NULL);
+}
+
+static void set_feed_tabs_visible(bool on) {
+    if (g_app.subtab_1 != R_INVALID_ID) Rwidget_set_visibility(g_app.subtab_1, on ? R_VISIBLE : R_COLLAPSED);
+    if (g_app.subtab_2 != R_INVALID_ID) Rwidget_set_visibility(g_app.subtab_2, on ? R_VISIBLE : R_COLLAPSED);
+}
+
+static void open_search_explore_view(void) {
+    ensure_feed_stage();
+    set_feed_tabs_visible(false);
+    set_top_bar_visible(true);
+    Rwidget_clear_children(g_app.search_host);
+
+    Rid wrap = Rwidget_create(R_WIDGET_VBOX);
+    Rpanel_set_spacing(wrap, 8);
+    Rslot_set_padding(wrap, 12, 8, 12, 8);
+
+    /* Search pill: icon inside the field, no separate button (Enter submits) */
+    Rid pill = Rwidget_create(R_WIDGET_BORDER);
+    Rborder_set_corner_radius(pill, 20, 20, 20, 20);
+    Rwidget_set_color(pill, R_COLOR_PANEL, 1.0f, 1.0f, 1.0f, 0.06f);
+    Rwidget_set_color(pill, R_COLOR_BORDER, 1.0f, 1.0f, 1.0f, 0.10f);
+
+    Rid srow = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(srow, 8);
+    Rslot_set_padding(srow, 12, 2, 8, 2);
+    Rslot_set_valign(srow, R_VALIGN_CENTER);
+    Rwidget_add_child(pill, srow);
+
+    Rid sicon = make_raven_icon("search", 16);
+    Rwidget_set_color(sicon, R_COLOR_TEXT, 0.45f, 0.48f, 0.51f, 1.0f);
+    Rwidget_add_child(srow, sicon);
+
+    g_app.search_input = Rwidget_create(R_WIDGET_TEXT_INPUT);
+    Rslot_set_fill(g_app.search_input, 1.0f);
+    Rtext_input_set_placeholder(g_app.search_input, "Search X");
+    Rtext_input_set_return_key(g_app.search_input, R_RETURN_KEY_SEARCH);
+    Rtext_input_set_committed_callback(g_app.search_input, on_search_committed, NULL);
+    Rwidget_set_color(g_app.search_input, R_COLOR_CONTROL, 0.0f, 0.0f, 0.0f, 0.0f);
+    Rwidget_add_child(srow, g_app.search_input);
+    Rwidget_add_child(wrap, pill);
+
+    /* Symmetric, evenly spread topic tabs */
+    Rid tabs = Rwidget_create(R_WIDGET_HBOX);
+    Rpanel_set_spacing(tabs, 4);
+    const char *labels[4] = { "Trending", "News", "Tech", "Sports" };
+    const char *topics[4] = { "trending", "breaking news", "AI OR tech", "sports" };
+    for (int i = 0; i < 4; ++i) {
+        Rid b = Rbutton_create(labels[i]);
+        Rslot_set_fill(b, 1.0f);
+        Rslot_set_padding(b, 0, 6, 0, 6);
+        Rwidget_set_color(b, R_COLOR_TEXT, 0.55f, 0.58f, 0.62f, 1.0f);
+        Rbutton_set_clicked_callback(b, on_explore_tab, (void *)topics[i]);
+        Rwidget_add_child(tabs, b);
+    }
+    Rwidget_add_child(wrap, tabs);
+
+    Rwidget_play_transition(wrap, R_TRANSITION_DROP, 0.0f);
+    Rwidget_add_child(g_app.search_host, wrap);
+}
+
+/* --- Sync Worker --- */
+typedef struct SyncReq { XFeedKind feed; bool load_older; } SyncReq;
+typedef struct SyncResult { int http_status; bool ok; size_t count; } SyncResult;
+
+static void on_sync_done_ui(void *user) {
+    SyncResult *sr = (SyncResult *)user;
+    g_app.fetch_in_flight = false;
+    update_loading(false);
+    if (sr->ok) {
+        render_feed(NULL);
+        update_status("");
+    } else if (sr->http_status == 429) {
+        update_status("Rate limited (429) — wait a few minutes");
+    } else {
+        char msg[128]; snprintf(msg, sizeof(msg), "Sync failed (HTTP %d)", sr->http_status);
+        update_status(msg);
+    }
+    free(sr);
+}
+
+static void sync_worker(void *user) {
+    SyncReq *req = (SyncReq *)user;
+    XFeedKind feed = req->feed; bool load_older = req->load_older; free(req);
+    SyncResult *sr = (SyncResult *)calloc(1, sizeof(SyncResult));
+    if (!g_app.tx_state.initialized) x_tx_id_bootstrap(g_app.http, g_app.paths.tx_cache_path, &g_app.tx_state);
+    if (!g_app.gql.home_timeline_id[0] || !g_app.gql.home_latest_id[0] || !g_app.gql.favorite_tweet_id[0]) {
+        if (x_graphql_discover_ids(g_app.http, &g_app.gql))
+            x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+    }
+    char cur[256] = {0};
+    if (load_older) x_store_get_cursor(g_app.store, feed, cur, sizeof(cur), NULL);
+
+    XTimelinePage page = {0};
+    sr->ok = x_graphql_fetch_timeline(g_app.http, &g_app.gql, &g_app.session, &g_app.tx_state,
+                                      feed, cur[0] ? cur : NULL, &page, &sr->http_status);
+    if (!sr->ok && sr->http_status == 404 && x_graphql_discover_ids(g_app.http, &g_app.gql)) {
+        x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+        sr->ok = x_graphql_fetch_timeline(g_app.http, &g_app.gql, &g_app.session, &g_app.tx_state,
+                                          feed, cur[0] ? cur : NULL, &page, &sr->http_status);
+    }
+    if (sr->ok && page.count > 0) { x_store_save_timeline_page(g_app.store, feed, &page); sr->count = page.count; }
+    x_timeline_page_free(&page);
+    Rtask_post(on_sync_done_ui, sr);
+}
+
+static void trigger_sync(bool load_older) {
+    if (g_app.fetch_in_flight) return;
+    if (!g_app.session.valid) { update_status("Copy HomeTimeline as cURL -> Import"); return; }
+    g_app.fetch_in_flight = true;
+    update_loading(true);
+    update_status("");
+    SyncReq *req = (SyncReq *)calloc(1, sizeof(SyncReq));
+    if (!req) { g_app.fetch_in_flight = false; return; }
+    req->feed = g_app.active_feed; req->load_older = load_older;
+    Rtask_run_async(sync_worker, req);
+}
+
+static void apply_imported_op(const char *op, const char *qid) {
+    if (!op || !op[0] || !qid || !qid[0]) return;
+    struct { const char *name; char *dst; size_t sz; } map[] = {
+        { "HomeTimeline",       g_app.gql.home_timeline_id,        sizeof(g_app.gql.home_timeline_id) },
+        { "HomeLatestTimeline", g_app.gql.home_latest_id,          sizeof(g_app.gql.home_latest_id) },
+        { "TweetDetail",        g_app.gql.tweet_detail_id,         sizeof(g_app.gql.tweet_detail_id) },
+        { "UserByScreenName",   g_app.gql.user_by_screen_name_id,  sizeof(g_app.gql.user_by_screen_name_id) },
+        { "UserTweets",         g_app.gql.user_tweets_id,          sizeof(g_app.gql.user_tweets_id) },
+        { "UserOriginalsTimeline", g_app.gql.user_tweets_id,       sizeof(g_app.gql.user_tweets_id) },
+        { "CreateTweet",        g_app.gql.create_tweet_id,         sizeof(g_app.gql.create_tweet_id) },
+        { "FavoriteTweet",      g_app.gql.favorite_tweet_id,       sizeof(g_app.gql.favorite_tweet_id) },
+        { "UnfavoriteTweet",    g_app.gql.unfavorite_tweet_id,     sizeof(g_app.gql.unfavorite_tweet_id) },
+        { "CreateRetweet",      g_app.gql.create_retweet_id,       sizeof(g_app.gql.create_retweet_id) },
+        { "DeleteRetweet",      g_app.gql.delete_retweet_id,       sizeof(g_app.gql.delete_retweet_id) },
+        { "CreateBookmark",     g_app.gql.create_bookmark_id,      sizeof(g_app.gql.create_bookmark_id) },
+        { "DeleteBookmark",     g_app.gql.delete_bookmark_id,      sizeof(g_app.gql.delete_bookmark_id) },
+        { "SearchTimeline",     g_app.gql.search_timeline_id,      sizeof(g_app.gql.search_timeline_id) },
+        { "CreateFriendship",   g_app.gql.create_friendship_id,    sizeof(g_app.gql.create_friendship_id) },
+        { "DestroyFriendship",  g_app.gql.destroy_friendship_id,   sizeof(g_app.gql.destroy_friendship_id) },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
+        if (strcmp(op, map[i].name) == 0) {
+            snprintf(map[i].dst, map[i].sz, "%s", qid);
+            return;
+        }
+    }
+}
+
+static void on_paste_curl(Rid s, const char *a, void *u) {
+    (void)s; (void)a; (void)u;
+    size_t len = 0;
+    char *clip = (char *)Rclipboard_get_data("text/plain", &len);
+    if (!clip || len == 0) { update_status("Clipboard empty"); return; }
+    XCurlImportResult imp;
+    bool ok = x_curl_import_parse(clip, &imp);
+    Rmemory_free(clip);
+    if (!ok) { update_status("No auth_token + ct0 in clipboard"); return; }
+    g_app.session = imp.session;
+    x_session_save(g_app.paths.session_path, &g_app.session);
+    if (imp.bearer_token[0]) { snprintf(g_app.gql.bearer_token, sizeof(g_app.gql.bearer_token), "%s", imp.bearer_token); g_app.gql.loaded = true; }
+    if (imp.query_id[0] && imp.operation_name[0]) {
+        apply_imported_op(imp.operation_name, imp.query_id);
+        x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Imported %s query id", imp.operation_name);
+        update_status(msg);
+        update_left_header();
+        if (strcmp(imp.operation_name, "HomeTimeline") == 0 ||
+            strcmp(imp.operation_name, "HomeLatestTimeline") == 0)
+            trigger_sync(false);
+        return;
+    }
+    update_left_header();
+    update_status("Syncing...");
+    trigger_sync(false);
+}
+
+static void on_import_btn_clicked(Rid btn, void *u) { (void)btn; on_paste_curl(R_INVALID_ID, NULL, u); }
+static void update_left_header(void) {
+    if (g_app.left_action_host == R_INVALID_ID) return;
+    Rwidget_clear_children(g_app.left_action_host);
+    if (!g_app.session.valid) {
+        Rwidget_add_child(g_app.left_action_host, make_icon_button(g_app.ic_import, "Import", on_import_btn_clicked, NULL));
+        return;
+    }
+    if (!g_app.viewer_ok) return;
+
+    Rid btn = Rbutton_create("");
+    Rid av = Rwidget_create(R_WIDGET_IMAGE);
+    Rwidget_add_child(btn, av);
+    Rbutton_set_clicked_callback(btn, on_viewer_avatar_clicked, NULL);
+    Rwidget_add_child(g_app.left_action_host, btn);
+
+    if (g_app.viewer.avatar_url[0]) {
+        MediaJob *aj = (MediaJob *)calloc(1, sizeof(MediaJob));
+        if (aj) {
+            aj->kind = MJOB_AVATAR; aj->avatar_px = 32; aj->gen = g_app.render_gen;
+            aj->persistent = true; aj->target = av;
+            snprintf(aj->url, sizeof(aj->url), "%s", g_app.viewer.avatar_url);
+            media_pool_push(aj);
+        }
+    }
+}
+
+/* --- Viewer identity & edit profile --- */
+typedef struct EditJob {
+    char name[128];
+    char bio[512];
+    bool ok;
+    int  http_status;
+} EditJob;
+
+static void on_viewer_avatar_clicked(Rid btn, void *u) {
+    (void)btn; (void)u;
+    if (!g_app.viewer_ok) return;
+    XTweet t;
+    memset(&t, 0, sizeof(t));
+    snprintf(t.author_id, sizeof(t.author_id), "%s", g_app.viewer.id);
+    snprintf(t.author_handle, sizeof(t.author_handle), "%s", g_app.viewer.handle);
+    snprintf(t.author_name, sizeof(t.author_name), "%s", g_app.viewer.name);
+    snprintf(t.author_avatar_url, sizeof(t.author_avatar_url), "%s", g_app.viewer.avatar_url);
+    open_profile_view_from_tweet(&t);
+    g_profile_is_self = true;
+}
+
+static void on_viewer_done_ui(void *user) {
+    XViewer *v = (XViewer *)user;
+    if (v) {
+        g_app.viewer = *v;
+        g_app.viewer_ok = v->handle[0] != '\0';
+        free(v);
+    }
+    update_left_header();
+}
+
+static void viewer_worker(void *user) {
+    (void)user;
+    XViewer *v = (XViewer *)calloc(1, sizeof(XViewer));
+    if (!v) return;
+    int st = 0;
+    x_graphql_fetch_viewer(g_app.http, &g_app.gql, &g_app.session, v, &st);
+    Rtask_post(on_viewer_done_ui, v);
+}
+
+static void on_edit_profile_done_ui(void *user) {
+    EditJob *ej = (EditJob *)user;
+    if (ej->ok) {
+        snprintf(g_app.viewer.name, sizeof(g_app.viewer.name), "%s", ej->name);
+        snprintf(g_app.viewer.bio, sizeof(g_app.viewer.bio), "%s", ej->bio);
+        g_app.edit_profile_open = false;
+        update_status("Profile updated");
+        rebuild_overlay();
+        update_left_header();
+    } else {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Profile update failed (HTTP %d)", ej->http_status);
+        update_status(msg);
+    }
+    free(ej);
+}
+
+static void edit_profile_worker(void *user) {
+    EditJob *ej = (EditJob *)user;
+    ej->ok = x_graphql_update_profile(g_app.http, &g_app.gql, &g_app.session,
+                                      ej->name, ej->bio, &ej->http_status);
+    Rtask_post(on_edit_profile_done_ui, ej);
+}
+
+static void on_save_profile(Rid btn, void *u) {
+    (void)btn; (void)u;
+    EditJob *ej = (EditJob *)calloc(1, sizeof(EditJob));
+    if (!ej) return;
+    const char *name = g_app.edit_name_input != R_INVALID_ID ? Rtext_input_get_text(g_app.edit_name_input) : "";
+    const char *bio  = g_app.edit_bio_input != R_INVALID_ID ? Rtext_input_get_text(g_app.edit_bio_input) : "";
+    snprintf(ej->name, sizeof(ej->name), "%s", name ? name : "");
+    snprintf(ej->bio, sizeof(ej->bio), "%s", bio ? bio : "");
+    update_status("Saving profile...");
+    Rtask_run_async(edit_profile_worker, ej);
+}
+
+static void on_cancel_edit_profile(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.edit_profile_open = false;
+    rebuild_overlay();
+}
+
+static void on_open_edit_profile(Rid btn, void *u) {
+    (void)btn; (void)u;
+    g_app.edit_profile_open = true;
+    rebuild_overlay();
+}
+
+
+static void update_tab_emphasis(void) {
+    if (g_app.subtab_1 != R_INVALID_ID && g_app.subtab_2 != R_INVALID_ID) {
+        bool fy = (g_app.active_feed == X_FEED_FOR_YOU);
+        Rwidget_set_color(g_app.subtab_1, R_COLOR_TEXT, fy ? 0.114f : 0.48f, fy ? 0.608f : 0.51f, fy ? 0.941f : 0.54f, 1.0f);
+        Rwidget_set_color(g_app.subtab_2, R_COLOR_TEXT, !fy ? 0.114f : 0.48f, !fy ? 0.608f : 0.51f, !fy ? 0.941f : 0.54f, 1.0f);
+    }
+}
+
+/* Native Notifications (uses existing auth_token + ct0 — NO WebView2 login!) */
+typedef struct NotifJob {
+    XNotifList list;
+    int        http_status;
+    int        tab;
+    bool       ok;
+} NotifJob;
+
+static int g_notif_tab = 0;
+static void notifs_worker(void *user);
+
+static void on_notif_tab(Rid btn, void *u) {
+    (void)btn;
+    int tab = (int)(intptr_t)u;
+    if (tab == g_notif_tab) return;
+    g_notif_tab = tab;
+    update_loading(true);
+    update_status("");
+    Rtask_run_async(notifs_worker, NULL);
+}
+
+static char g_notif_ids[64][32];
+
+static void on_notif_clicked(Rid btn, void *user) {
+    (void)btn;
+    char *tid = (char *)user;
+    if (!tid || !tid[0]) return;
+    memset(&g_app.detail_tweet, 0, sizeof(g_app.detail_tweet));
+    snprintf(g_app.detail_tweet.id, sizeof(g_app.detail_tweet.id), "%s", tid);
+    set_top_bar_visible(false);
+    update_loading(true);
+    update_status("");
+    ThreadJob *tj = (ThreadJob *)calloc(1, sizeof(ThreadJob));
+    if (tj) {
+        snprintf(tj->tweet_id, sizeof(tj->tweet_id), "%s", tid);
+        Rtask_run_async(thread_worker, tj);
+    }
+}
+
+static void on_notifs_done_ui(void *user) {
+    NotifJob *nj = (NotifJob *)user;
+    update_loading(false);
+    ensure_feed_stage();
+    Rwidget_clear_children(g_app.feed_list);
+
+    /* All / Mentions */
+    Rid tab_row = Rwidget_create(R_WIDGET_HBOX);
+    Rslot_set_padding(tab_row, 6, 0, 6, 4);
+    const char *tab_names[2] = { "All", "Mentions" };
+    for (int ti = 0; ti < 2; ++ti) {
+        Rid tb = Rbutton_create(tab_names[ti]);
+        Rslot_set_fill(tb, 1.0f);
+        Rwidget_set_color(tb, R_COLOR_TEXT,
+                          ti == nj->tab ? 0.114f : 0.48f,
+                          ti == nj->tab ? 0.608f : 0.51f,
+                          ti == nj->tab ? 0.941f : 0.54f, 1.0f);
+        Rbutton_set_clicked_callback(tb, on_notif_tab, (void *)(intptr_t)ti);
+        Rwidget_add_child(tab_row, tb);
+    }
+    Rwidget_add_child(g_app.feed_list, tab_row);
+    Rid tab_sep = Rwidget_create(R_WIDGET_BORDER);
+    Rslot_set_padding(tab_sep, 0, 0, 0, 1);
+    Rwidget_add_child(g_app.feed_list, tab_sep);
+
+    if (nj->ok && nj->list.count > 0) {
+        update_status("");
+        for (size_t i = 0; i < nj->list.count; ++i) {
+            Rid row = Rwidget_create(R_WIDGET_HBOX);
+            Rpanel_set_spacing(row, 10);
+            Rslot_set_padding(row, 14, 12, 14, 12);
+
+            Rid nic = Rwidget_create(R_WIDGET_IMAGE);
+            Rslot_set_valign(nic, R_VALIGN_TOP);
+            if (nj->list.items[i].avatar_url[0]) {
+                MediaJob *aj = (MediaJob *)calloc(1, sizeof(MediaJob));
+                if (aj) {
+                    aj->kind = MJOB_AVATAR; aj->gen = g_app.render_gen; aj->target = nic;
+                    snprintf(aj->url, sizeof(aj->url), "%s", nj->list.items[i].avatar_url);
+                    media_pool_push(aj);
+                }
+            } else if (strstr(nj->list.items[i].icon_kind, "heart") != NULL) {
+                Rimage_set_texture(nic, g_app.ic_heart_on);
+            } else if (strstr(nj->list.items[i].icon_kind, "retweet") != NULL) {
+                Rimage_set_texture(nic, g_app.ic_repost_on);
+            } else {
+                Rimage_set_texture(nic, g_app.ic_reply);
+            }
+            Rwidget_add_child(row, nic);
+
+            Rid ncol = Rwidget_create(R_WIDGET_VBOX);
+            Rpanel_set_spacing(ncol, 4); Rslot_set_fill(ncol, 1.0f);
+            char w[320]; wrap_text(nj->list.items[i].message, w, sizeof(w), 40);
+            Rid ml = Rlabel_create(w);
+            Rlabel_set_wrap(ml, 1);
+            Rwidget_set_color(ml, R_COLOR_TEXT, 0.94f, 0.95f, 0.96f, 1.0f);
+            Rwidget_add_child(ncol, ml);
+
+            if (nj->list.items[i].subtext[0]) {
+                char sw[320]; wrap_text(nj->list.items[i].subtext, sw, sizeof(sw), 40);
+                Rid sl = Rlabel_create(sw);
+                Rlabel_set_wrap(sl, 1);
+                Rwidget_set_color(sl, R_COLOR_TEXT, 0.48f, 0.51f, 0.54f, 1.0f);
+                Rwidget_add_child(ncol, sl);
+            }
+            Rwidget_add_child(row, ncol);
+
+            Rid row_btn = Rbutton_create("");
+            Rwidget_add_child(row_btn, row);
+            if (i < 64) {
+                snprintf(g_notif_ids[i], sizeof(g_notif_ids[i]), "%s", nj->list.items[i].tweet_id);
+                if (g_notif_ids[i][0]) Rbutton_set_clicked_callback(row_btn, on_notif_clicked, g_notif_ids[i]);
+            }
+            Rwidget_add_child(g_app.feed_list, row_btn);
+
+            Rid sep = Rwidget_create(R_WIDGET_BORDER);
+            Rslot_set_padding(sep, 0, 0, 0, 1);
+            Rwidget_add_child(g_app.feed_list, sep);
+        }
+    } else if (nj->ok) {
+        Rid empty = Rlabel_create("No notifications");
+        Rslot_set_padding(empty, 16, 16, 16, 16);
+        Rwidget_add_child(g_app.feed_list, empty);
+    } else {
+        char msg[96]; snprintf(msg, sizeof(msg), "Notifications unavailable (HTTP %d)", nj->http_status);
+        Rwidget_add_child(g_app.feed_list, Rlabel_create(msg));
+    }
+    free(nj->list.items);
+    free(nj);
+}
+
+static void notifs_worker(void *user) {
+    (void)user;
+    NotifJob *nj = (NotifJob *)calloc(1, sizeof(NotifJob));
+    nj->tab = g_notif_tab;
+    nj->ok = x_graphql_fetch_notifications(g_app.http, &g_app.gql, &g_app.session,
+                                           nj->tab == 1, &nj->list, &nj->http_status);
+    Rtask_post(on_notifs_done_ui, nj);
+}
+
+static void on_refresh(Rid s, const char *a, void *u)       { (void)s;(void)a;(void)u; trigger_sync(false); }
+static void on_subtab_first(Rid s, const char *a, void *u)  { (void)s;(void)a;(void)u; Rwidget_clear_children(g_app.search_host); set_feed_tabs_visible(true); set_top_bar_visible(true); g_app.active_feed = X_FEED_FOR_YOU; update_tab_emphasis(); render_feed(NULL); }
+static void on_subtab_second(Rid s, const char *a, void *u) { (void)s;(void)a;(void)u; Rwidget_clear_children(g_app.search_host); set_feed_tabs_visible(true); set_top_bar_visible(true); g_app.active_feed = X_FEED_FOLLOWING; update_tab_emphasis(); render_feed(NULL); }
+static void on_nav_home(Rid s, const char *a, void *u)      { (void)s;(void)a;(void)u; Rwidget_clear_children(g_app.search_host); set_feed_tabs_visible(true); set_top_bar_visible(true); g_app.active_feed = X_FEED_FOR_YOU; update_tab_emphasis(); render_feed(NULL); }
+static void on_nav_search(Rid s, const char *a, void *u)    { (void)s;(void)a;(void)u; open_search_explore_view(); }
+static void on_nav_grok(Rid s, const char *a, void *u)      { (void)s;(void)a;(void)u; Rwidget_clear_children(g_app.search_host); show_webview_stage("https://x.com/i/grok", "Grok (sign in once to save WebView2 session)"); }
+static void on_nav_notifs(Rid s, const char *a, void *u)    { (void)s;(void)a;(void)u; Rwidget_clear_children(g_app.search_host); set_feed_tabs_visible(false); update_loading(true); update_status(""); Rtask_run_async(notifs_worker, NULL); }
+static void on_nav_chat(Rid s, const char *a, void *u)      { (void)s;(void)a;(void)u; Rwidget_clear_children(g_app.search_host); show_webview_stage("https://x.com/messages", "Messages"); }
+
+int main(int argc, char **argv) {
+    x_paths_init(&g_app.paths);
+    x_graphql_load_config(g_app.paths.graphql_cache_path, g_app.paths.graphql_default_path, &g_app.gql);
+    x_session_load(g_app.paths.session_path, &g_app.session);
+    g_app.store = x_store_open(g_app.paths.db_path);
+    g_app.http  = x_http_create();
+
+    /* Headless maintenance mode: refresh all GraphQL query ids from x.com and exit. */
+    if (argc > 1 && strcmp(argv[1], "--discover") == 0) {
+        bool ok = x_graphql_discover_ids(g_app.http, &g_app.gql);
+        if (ok) x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+        x_http_destroy(g_app.http);
+        x_store_close(g_app.store);
+        return ok ? 0 : 1;
+    }
+
+    /* Headless session/query-id import from a saved "Copy as cURL" text file. */
+    if (argc > 2 && strcmp(argv[1], "--import-curl-file") == 0) {
+        FILE *fp = fopen(argv[2], "rb");
+        if (!fp) { x_http_destroy(g_app.http); x_store_close(g_app.store); return 1; }
+        fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+        char *text = (char *)malloc((size_t)sz + 1);
+        int rc = 1;
+        if (text && fread(text, 1, (size_t)sz, fp) == (size_t)sz) {
+            text[sz] = '\0';
+            XCurlImportResult imp;
+            if (x_curl_import_parse(text, &imp)) {
+                x_session_save(g_app.paths.session_path, &imp.session);
+                if (imp.bearer_token[0]) {
+                    snprintf(g_app.gql.bearer_token, sizeof(g_app.gql.bearer_token), "%s", imp.bearer_token);
+                    g_app.gql.loaded = true;
+                }
+                apply_imported_op(imp.operation_name, imp.query_id);
+                x_graphql_save_config(g_app.paths.graphql_cache_path, &g_app.gql);
+                rc = 0;
+            }
+        }
+        free(text);
+        fclose(fp);
+        x_http_destroy(g_app.http);
+        x_store_close(g_app.store);
+        return rc;
+    }
+
+    g_app.data_saver = true;
+    g_app.visible_limit = 40;
+    g_app.active_feed = X_FEED_FOR_YOU;
+    g_app.stage_mode = STAGE_FEED;
+    g_app.search_input = R_INVALID_ID;
+    g_app.compose_editor = R_INVALID_ID;
+    g_app.compose_attach_lbl = R_INVALID_ID;
+    g_app.edit_name_input = R_INVALID_ID;
+    g_app.edit_bio_input = R_INVALID_ID;
+
+    Rapp_set_id("com.ravenx.client");
+    Rerror_set_callback(on_raven_error);
+    Rinit(R_BACKEND_DEFAULT);
+    Rlook_set(R_LOOK_WINDOWS_DARK);
+
+    if (Rtheme_load("ui/x_theme.xml")) Rtheme_use("XClean");
+    Rtheme_set_accent(0.114f, 0.608f, 0.941f);
+    load_icons();
+
+    g_app.window         = Rwindow_create_from_xml_file(g_app.paths.ui_main_path);
+    g_app.main_stage     = Rwidget_find(g_app.window, "main_stage");
+    g_app.feed_scroll    = Rwidget_find(g_app.window, "feed_scroll");
+    g_app.feed_list      = Rwidget_find(g_app.window, "feed_list");
+    g_app.search_host    = Rwidget_find(g_app.window, "search_host");
+    g_app.compose_host   = Rwidget_find(g_app.window, "compose_host");
+    g_app.viewer_host    = Rwidget_find(g_app.window, "viewer_host");
+    g_app.top_bar        = Rwidget_find(g_app.window, "top_bar");
+    g_app.status_label   = Rwidget_find(g_app.window, "status_label");
+    g_app.loading_strip  = Rwidget_find(g_app.window, "loading_strip");
+    g_app.cache_stats    = Rwidget_find(g_app.window, "cache_stats");
+    g_app.left_action_host = Rwidget_find(g_app.window, "left_action_host");
+    g_app.subtab_1       = Rwidget_find(g_app.window, "subtab_1");
+    g_app.subtab_2       = Rwidget_find(g_app.window, "subtab_2");
+
+    Raction_bind("session.paste_curl",      on_paste_curl, NULL);
+    Raction_bind("feed.refresh",            on_refresh, NULL);
+    Raction_bind("subtab.first",            on_subtab_first, NULL);
+    Raction_bind("subtab.second",           on_subtab_second, NULL);
+    Raction_bind("nav.home",                on_nav_home, NULL);
+    Raction_bind("nav.search",              on_nav_search, NULL);
+    Raction_bind("nav.grok",                on_nav_grok, NULL);
+    Raction_bind("nav.notifs",              on_nav_notifs, NULL);
+    Raction_bind("nav.chat",                on_nav_chat, NULL);
+    Raction_bind("settings.open",           on_open_settings, NULL);
+    Raction_bind("ui.escape",               on_escape, NULL);
+
+    update_left_header();
+    update_tab_emphasis();
+    media_pool_start();
+    render_feed(NULL);
+    rebuild_overlay();
+    if (g_app.session.valid) Rtask_run_async(viewer_worker, NULL);
+
+    int64_t last_sync = 0;
+    x_store_get_cursor(g_app.store, g_app.active_feed, NULL, 0, &last_sync);
+    if (g_app.session.valid && ((int64_t)time(NULL) - last_sync) > 300) {
+        trigger_sync(false);
+    } else {
+        update_status(g_app.session.valid ? "" : "Copy HomeTimeline as cURL -> Import");
+    }
+
+    while (Rwait_frame(-1.0)) {}
+
+    x_timeline_page_free(&g_app.current_page);
+    x_http_destroy(g_app.http);
+    x_store_close(g_app.store);
+    Rshutdown();
+    return 0;
+}

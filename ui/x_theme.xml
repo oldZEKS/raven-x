@@ -1,0 +1,17 @@
+<Theme Name="XClean" Look="WindowsDark" Accent="#1D9BF0" CornerRadius="0">
+  <Colors
+    Background="#000000F2"
+    Panel="#00000000"
+    Surface="#00000000"
+    Border="#FFFFFF1A"
+    Text="#E7E9EA"
+    TextSecondary="#71767B"
+    Accent="#1D9BF0"
+  />
+  <Style Widget="Button" CornerRadius="10" Background="#00000000" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="Button" State="Hovered" Background="#FFFFFF0F" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="Button" State="Pressed" Background="#FFFFFF1A" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="TextInput" CornerRadius="12" Background="#FFFFFF0D" Border="#FFFFFF1C"/>
+  <Style Widget="RichTextEditor" CornerRadius="14" Background="#00000038" Border="#FFFFFF18"/>
+  <Style Widget="Border" CornerRadius="18" Background="#00000048" Border="#FFFFFF26"/>
+</Theme>

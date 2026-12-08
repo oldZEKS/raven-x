@@ -1,0 +1,17 @@
+# Build output
+build/
+mcp-server/target/
+build_log.txt
+
+# Compiled artifacts
+*.exe
+*.dll
+*.obj
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# IDE / local
+.vs/
+CMakeUserPresets.json
