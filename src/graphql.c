@@ -146,6 +146,10 @@ static bool load_one(const char *path, XGraphQLConfig *cfg) {
             snprintf(cfg->create_friendship_id, sizeof(cfg->create_friendship_id), "%s", v);
         if ((v = yyjson_get_str(yyjson_obj_get(ops, "DestroyFriendship"))) != NULL)
             snprintf(cfg->destroy_friendship_id, sizeof(cfg->destroy_friendship_id), "%s", v);
+        if ((v = yyjson_get_str(yyjson_obj_get(ops, "Bookmarks"))) != NULL)
+            snprintf(cfg->bookmarks_id, sizeof(cfg->bookmarks_id), "%s", v);
+        if ((v = yyjson_get_str(yyjson_obj_get(ops, "DeleteTweet"))) != NULL)
+            snprintf(cfg->delete_tweet_id, sizeof(cfg->delete_tweet_id), "%s", v);
     }
 
     yyjson_val *feats = yyjson_obj_get(root, "default_features");
@@ -192,7 +196,9 @@ bool x_graphql_save_config(const char *cache_path, const XGraphQLConfig *cfg) {
         "    \"DeleteBookmark\": \"%s\",\n"
         "    \"SearchTimeline\": \"%s\",\n"
         "    \"CreateFriendship\": \"%s\",\n"
-        "    \"DestroyFriendship\": \"%s\"\n"
+        "    \"DestroyFriendship\": \"%s\",\n"
+        "    \"Bookmarks\": \"%s\",\n"
+        "    \"DeleteTweet\": \"%s\"\n"
         "  },\n"
         "  \"default_features\": %s\n"
         "}\n",
@@ -203,6 +209,7 @@ bool x_graphql_save_config(const char *cache_path, const XGraphQLConfig *cfg) {
         cfg->create_retweet_id, cfg->delete_retweet_id,
         cfg->create_bookmark_id, cfg->delete_bookmark_id, cfg->search_timeline_id,
         cfg->create_friendship_id, cfg->destroy_friendship_id,
+        cfg->bookmarks_id, cfg->delete_tweet_id,
         cfg->features_json[0] ? cfg->features_json : "{}"
     );
     fclose(fp);
@@ -359,6 +366,8 @@ bool x_graphql_discover_ids(XHttpClient *http, XGraphQLConfig *cfg) {
         any |= find_op_in_bundle(js.body, "SearchTimeline", cfg->search_timeline_id, sizeof(cfg->search_timeline_id));
         any |= find_op_in_bundle(js.body, "CreateFriendship", cfg->create_friendship_id, sizeof(cfg->create_friendship_id));
         any |= find_op_in_bundle(js.body, "DestroyFriendship", cfg->destroy_friendship_id, sizeof(cfg->destroy_friendship_id));
+        any |= find_op_in_bundle(js.body, "Bookmarks", cfg->bookmarks_id, sizeof(cfg->bookmarks_id));
+        any |= find_op_in_bundle(js.body, "DeleteTweet", cfg->delete_tweet_id, sizeof(cfg->delete_tweet_id));
 
         url_count = disc_collect_chunk_refs(js.body, url, urls, url_count);
         x_http_response_free(&js);
@@ -843,7 +852,8 @@ bool x_graphql_create_tweet(XHttpClient *http, const XGraphQLConfig *cfg,
 
 bool x_graphql_search_tweets(XHttpClient *http, const XGraphQLConfig *cfg,
                              const XSession *session, const XTxIdState *tx_state,
-                             const char *query, XTimelinePage *out_page, int *out_http_status) {
+                             const char *query, const char *product,
+                             XTimelinePage *out_page, int *out_http_status) {
     if (!http || !cfg || !cfg->search_timeline_id[0] || !session || !session->valid || !query || !query[0])
         return false;
 
@@ -851,9 +861,10 @@ bool x_graphql_search_tweets(XHttpClient *http, const XGraphQLConfig *cfg,
     char esc_q[256];
     json_escape(query, esc_q, sizeof(esc_q));
     char vars[512];
+    const char *prod = (product && product[0]) ? product : "Top";
     snprintf(vars, sizeof(vars),
-             "{\"rawQuery\":\"%s\",\"count\":20,\"querySource\":\"typed_query\",\"product\":\"Top\"}",
-             esc_q);
+             "{\"rawQuery\":\"%s\",\"count\":20,\"querySource\":\"typed_query\",\"product\":\"%s\"}",
+             esc_q, prod);
 
     char body[12288];
     snprintf(body, sizeof(body),
@@ -896,11 +907,17 @@ bool x_graphql_fetch_notifications(XHttpClient *http, const XGraphQLConfig *cfg,
     char headers[2048];
     snprintf(headers, sizeof(headers),
              "Authorization: Bearer %s\r\nCookie: %s\r\nx-csrf-token: %s\r\n"
-             "x-twitter-auth-type: OAuth2Session\r\nx-twitter-active-user: yes\r\nAccept: */*\r\n",
+             "x-twitter-auth-type: OAuth2Session\r\nx-twitter-active-user: yes\r\n"
+             "Origin: https://x.com\r\nReferer: https://x.com/home\r\nAccept: */*\r\n",
              cfg->bearer_token, cookie, session->ct0);
 
     XHttpResponse res;
-    if (!x_http_get(http, url, headers, &res)) return false;
+    if (!x_http_get(http, url, headers, &res) || res.status_code != 200) {
+        x_http_response_free(&res);
+        const char *alt = "https://api.x.com/1.1/account/verify_credentials.json"
+                          "?include_entities=false&skip_status=true&include_email=false";
+        if (!x_http_get(http, alt, headers, &res)) return false;
+    }
     if (out_http_status) *out_http_status = res.status_code;
 
     bool ok = false;
@@ -1274,4 +1291,104 @@ bool x_graphql_update_profile(XHttpClient *http, const XGraphQLConfig *cfg,
     bool ok = (res.status_code == 200);
     x_http_response_free(&res);
     return ok;
+}
+
+
+bool x_graphql_fetch_bookmarks(XHttpClient *http, const XGraphQLConfig *cfg,
+                               const XSession *session, const XTxIdState *tx_state,
+                               XTimelinePage *out_page, int *out_http_status) {
+    if (!http || !cfg || !cfg->bookmarks_id[0] || !session || !session->valid || !out_page)
+        return false;
+
+    memset(out_page, 0, sizeof(*out_page));
+    const char *vars = "{\"count\":20,\"includePromotedContent\":false}";
+    char enc_v[512], enc_f[8192], path[128], url[10240];
+    url_encode(vars, enc_v, sizeof(enc_v));
+    url_encode(cfg->features_json[0] ? cfg->features_json : "{}", enc_f, sizeof(enc_f));
+    snprintf(path, sizeof(path), "/i/api/graphql/%s/Bookmarks", cfg->bookmarks_id);
+    snprintf(url, sizeof(url), "https://x.com%s?variables=%s&features=%s", path, enc_v, enc_f);
+
+    char cookie[512];
+    x_session_format_cookie(session, cookie, sizeof(cookie));
+    char tx_id[256] = {0};
+    bool has_tx = (tx_state && x_tx_id_generate(tx_state, "GET", path, tx_id, sizeof(tx_id)));
+
+    char headers[2048];
+    snprintf(headers, sizeof(headers),
+             "Authorization: Bearer %s\r\nCookie: %s\r\nx-csrf-token: %s\r\n"
+             "x-twitter-auth-type: OAuth2Session\r\nx-twitter-active-user: yes\r\n"
+             "%s%s%sAccept: */*\r\n",
+             cfg->bearer_token, cookie, session->ct0,
+             has_tx ? "x-client-transaction-id: " : "", has_tx ? tx_id : "", has_tx ? "\r\n" : "");
+
+    XHttpResponse res;
+    if (!x_http_get(http, url, headers, &res)) return false;
+    if (out_http_status) *out_http_status = res.status_code;
+
+    bool ok = false;
+    if (res.status_code == 200 && res.body) {
+        yyjson_doc *doc = yyjson_read(res.body, res.body_len, 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *insts = yyjson_obj_get(
+                yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(root, "data"),
+                    "bookmark_timeline_v2"), "timeline"), "instructions");
+            parse_timeline_instructions(insts, out_page);
+            for (size_t i = 0; i < out_page->count; ++i) out_page->tweets[i].bookmarked = true;
+            yyjson_doc_free(doc);
+            ok = true;
+        }
+    }
+    x_http_response_free(&res);
+    return ok;
+}
+
+bool x_graphql_delete_tweet(XHttpClient *http, const XGraphQLConfig *cfg,
+                            const XSession *session, const XTxIdState *tx_state,
+                            const char *tweet_id, int *out_http_status) {
+    if (!cfg || !cfg->delete_tweet_id[0] || !tweet_id || !tweet_id[0]) return false;
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"variables\":{\"tweet_id\":\"%s\",\"dark_request\":false},\"queryId\":\"%s\"}",
+             tweet_id, cfg->delete_tweet_id);
+    return graphql_post_op(http, cfg, session, tx_state,
+                           cfg->delete_tweet_id, "DeleteTweet", body, out_http_status);
+}
+
+static bool rest_post_user_action(XHttpClient *http, const XGraphQLConfig *cfg,
+                                  const XSession *session, const char *url,
+                                  const char *user_id, int *out_http_status) {
+    if (!http || !cfg || !session || !session->valid || !user_id || !user_id[0]) return false;
+    char cookie[512], headers[2048], body[128];
+    x_session_format_cookie(session, cookie, sizeof(cookie));
+    snprintf(headers, sizeof(headers),
+             "Authorization: Bearer %s\r\nCookie: %s\r\nx-csrf-token: %s\r\n"
+             "x-twitter-auth-type: OAuth2Session\r\nx-twitter-active-user: yes\r\n"
+             "Content-Type: application/x-www-form-urlencoded\r\nAccept: */*\r\n",
+             cfg->bearer_token, cookie, session->ct0);
+    snprintf(body, sizeof(body), "user_id=%s", user_id);
+    XHttpResponse res;
+    if (!x_http_post_json(http, url, headers, body, &res)) return false;
+    if (out_http_status) *out_http_status = res.status_code;
+    bool ok = (res.status_code == 200);
+    x_http_response_free(&res);
+    return ok;
+}
+
+bool x_graphql_mute_user(XHttpClient *http, const XGraphQLConfig *cfg,
+                         const XSession *session, const char *user_id,
+                         bool do_mute, int *out_http_status) {
+    const char *url = do_mute
+        ? "https://x.com/i/api/1.1/mutes/users/create.json"
+        : "https://x.com/i/api/1.1/mutes/users/destroy.json";
+    return rest_post_user_action(http, cfg, session, url, user_id, out_http_status);
+}
+
+bool x_graphql_block_user(XHttpClient *http, const XGraphQLConfig *cfg,
+                          const XSession *session, const char *user_id,
+                          bool do_block, int *out_http_status) {
+    const char *url = do_block
+        ? "https://x.com/i/api/1.1/blocks/create.json"
+        : "https://x.com/i/api/1.1/blocks/destroy.json";
+    return rest_post_user_action(http, cfg, session, url, user_id, out_http_status);
 }

@@ -12,13 +12,13 @@ Effort key: S ≈ 1 session · M ≈ 2–4 sessions · L ≈ 1–2 weeks · XL �
 | Profile surface: header + user tweets + navigation | 🟡 in progress | M |
 | Repair GraphQL operation discovery for the new `x-web` chunked bundles | 🟡 partial (new format parsed; remaining ops need cURL import) | M |
 | Bounded media job queue (avoid 80+ concurrent avatar/preview jobs) | ✅ done | S |
-| Feed rendering optimization (incremental append, no full rebuild) | ⬜ | M |
+| Feed rendering optimization (incremental append, no full rebuild) | ✅ done | M |
 
 ## Phase 1 — Social graph
 | Item | Effort |
 | :--- | :--- |
-| Follow / Unfollow (mutation + button state) | M |
-| Mute, Block, Report user | M |
+| Follow / Unfollow (mutation + button state) | ✅ done |
+| Mute, Block user (Report pending) | ✅ done |
 | Profile tabs: Posts / Replies / Media / Likes | L |
 | Edit profile (name, bio, avatar) | L |
 | Notifications: tabs (All / Mentions), tap-through, unread badge | M |
@@ -36,7 +36,7 @@ Effort key: S ≈ 1 session · M ≈ 2–4 sessions · L ≈ 1–2 weeks · XL �
 | :--- | :--- |
 | Search tabs (Top / Latest / People / Media) + advanced filters | M |
 | Explore trends + Who to follow | M |
-| Bookmarks screen | M |
+| Bookmarks screen | ✅ done |
 | Lists (create, members, timeline) | L |
 | Communities | L |
 | Spaces (audio) | XL |
@@ -59,8 +59,8 @@ Effort key: S ≈ 1 session · M ≈ 2–4 sessions · L ≈ 1–2 weeks · XL �
 | Item | Effort |
 | :--- | :--- |
 | Virtualized feed (only visible cards mounted) | L |
-| Media pipeline: dedicated bounded pool, cancel off-screen jobs | M |
-| Incremental timeline rendering | M |
+| Media pipeline: dedicated bounded pool, cancel stale jobs, LRU texture & disk cache | ✅ done |
+| Incremental timeline rendering | ✅ done |
 | Cold-start: cached profile/notification pages | M |
 | Keyboard shortcuts + accessibility | M |
 

@@ -1,6 +1,10 @@
 #include "media_cache.h"
 
+#ifdef _WIN32
 static bool make_rounded_photo_png(const char *src_path, const char *dst_png);
+#else
+static bool make_rounded_photo_png(const char *src_path, const char *dst_png) { (void)src_path; (void)dst_png; return false; }
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -121,7 +125,7 @@ static bool make_circular_avatar_png(const char *src_path, const char *dst_png, 
     IWICImagingFactory *factory = NULL;
     hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
                           &IID_IWICImagingFactory, (void **)&factory);
-    if (FAILED(hr) || !factory) { (void)did_init; return false; }
+    if (FAILED(hr) || !factory) { if (did_init) CoUninitialize(); return false; }
 
     wchar_t wsrc[512] = {0};
     MultiByteToWideChar(CP_UTF8, 0, src_path, -1, wsrc, 511);
@@ -170,7 +174,7 @@ static bool make_circular_avatar_png(const char *src_path, const char *dst_png, 
     if (frame)   IWICBitmapFrameDecode_Release(frame);
     if (decoder) IWICBitmapDecoder_Release(decoder);
     IWICImagingFactory_Release(factory);
-    (void)did_init;
+    if (did_init) CoUninitialize();
     return ok;
 }
 #else
@@ -208,18 +212,19 @@ bool x_media_cache_resolve(XStore *store, XHttpClient *http, const char *media_d
         snprintf(out_local_path, out_sz, "%s/%016llx.%s", media_dir, (unsigned long long)h, guess_ext(url));
 #endif
 
-    if (!x_http_download_file(http, url, raw_path)) return false;
+    bool have_raw = false;
+    {
+        FILE *chk = fopen(raw_path, "rb");
+        if (chk) { fseek(chk, 0, SEEK_END); have_raw = (ftell(chk) > 0); fclose(chk); }
+    }
+    if (!have_raw && !x_http_download_file(http, url, raw_path)) return false;
 
     if (avatar_px > 0) {
         if (!make_circular_avatar_png(raw_path, out_local_path, (unsigned)avatar_px)) {
             snprintf(out_local_path, out_sz, "%s", raw_path);
         }
-    } else if (!strstr(url, ".mp4") && !strstr(url, ".gif")) {
-        char rnd_path[512];
-        snprintf(rnd_path, sizeof(rnd_path), "%s_rnd.png", raw_path);
-        if (make_rounded_photo_png(raw_path, rnd_path)) {
-            snprintf(out_local_path, out_sz, "%s", rnd_path);
-        }
+    } else {
+        snprintf(out_local_path, out_sz, "%s", raw_path);
     }
 
     long fsize = 0;
@@ -295,7 +300,7 @@ static bool make_rounded_photo_png(const char *src_path, const char *dst_png) {
     IWICImagingFactory *factory = NULL;
     if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
                                 &IID_IWICImagingFactory, (void **)&factory)) || !factory) {
-        (void)did_init;
+        if (did_init) CoUninitialize();
         return false;
     }
 
@@ -341,7 +346,7 @@ static bool make_rounded_photo_png(const char *src_path, const char *dst_png) {
     if (frm) IWICBitmapFrameDecode_Release(frm);
     if (dec) IWICBitmapDecoder_Release(dec);
     IWICImagingFactory_Release(factory);
-    (void)did_init;
+    if (did_init) CoUninitialize();
     return ok;
 }
 #else
@@ -350,7 +355,7 @@ static bool make_rounded_photo_png(const char *s, const char *d) { (void)s;(void
 #endif
 
 static bool make_blurred_preview_png(const char *src_path, const char *dst_png) {
-    const UINT W = 340, H = 190;
+    const UINT W = 170, H = 95;
     uint8_t *pixels = (uint8_t *)malloc((size_t)W * H * 4);
     if (!pixels) return false;
 
@@ -385,7 +390,7 @@ static bool make_blurred_preview_png(const char *src_path, const char *dst_png) 
             if (dec) IWICBitmapDecoder_Release(dec);
             IWICImagingFactory_Release(factory);
         }
-        (void)did_init;
+        if (did_init) CoUninitialize();
     }
 
     if (!decoded) {
@@ -401,7 +406,7 @@ static bool make_blurred_preview_png(const char *src_path, const char *dst_png) 
         }
     } else {
         /* Heavy blur + slight dark scrim so centered "Load image" button pops */
-        box_blur_rgba(pixels, W, H, 10);
+        box_blur_rgba(pixels, W, H, 4);
         for (size_t i = 0; i < (size_t)W * H; ++i) {
             pixels[i * 4 + 0] = (uint8_t)(pixels[i * 4 + 0] * 0.72f);
             pixels[i * 4 + 1] = (uint8_t)(pixels[i * 4 + 1] * 0.72f);
@@ -409,9 +414,39 @@ static bool make_blurred_preview_png(const char *src_path, const char *dst_png) 
         }
     }
 
-    apply_rounded_corners_rgba(pixels, W, H, 12.0f);
-    bool ok = write_rgba_png(dst_png, pixels, W, H);
+    /* Fast 2x bilinear upscale from 170x95 -> 340x190 so unloaded previews fill full card width cleanly */
+    const UINT OW = W * 2, OH = H * 2;
+    uint8_t *out_px = (uint8_t *)malloc((size_t)OW * OH * 4);
+    if (!out_px) { free(pixels); return false; }
+    for (UINT y = 0; y < OH; ++y) {
+        float sy = ((float)y + 0.5f) * 0.5f - 0.5f;
+        if (sy < 0.0f) sy = 0.0f;
+        UINT y0 = (UINT)sy;
+        UINT y1 = (y0 + 1 < H) ? y0 + 1 : H - 1;
+        float fy = sy - (float)y0;
+        for (UINT x = 0; x < OW; ++x) {
+            float sx = ((float)x + 0.5f) * 0.5f - 0.5f;
+            if (sx < 0.0f) sx = 0.0f;
+            UINT x0 = (UINT)sx;
+            UINT x1 = (x0 + 1 < W) ? x0 + 1 : W - 1;
+            float fx = sx - (float)x0;
+            const uint8_t *p00 = pixels + ((size_t)y0 * W + x0) * 4;
+            const uint8_t *p10 = pixels + ((size_t)y0 * W + x1) * 4;
+            const uint8_t *p01 = pixels + ((size_t)y1 * W + x0) * 4;
+            const uint8_t *p11 = pixels + ((size_t)y1 * W + x1) * 4;
+            uint8_t *d = out_px + ((size_t)y * OW + x) * 4;
+            for (int c = 0; c < 3; ++c) {
+                float top = p00[c] * (1.0f - fx) + p10[c] * fx;
+                float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
+                d[c] = (uint8_t)(top * (1.0f - fy) + bot * fy);
+            }
+            d[3] = 255;
+        }
+    }
     free(pixels);
+    apply_rounded_corners_rgba(out_px, OW, OH, 12.0f);
+    bool ok = write_rgba_png(dst_png, out_px, OW, OH);
+    free(out_px);
     return ok;
 }
 #else
@@ -425,22 +460,29 @@ bool x_media_cache_blurred_preview(XStore *store, XHttpClient *http, const char 
     if (!store || !media_dir || !url || !url[0] || !out_preview_path) return false;
     if (out_full_bytes) *out_full_bytes = -1;
 
-    if (http && out_full_bytes) {
-        *out_full_bytes = x_http_head_size(http, url);
+    char cache_key[540];
+    snprintf(cache_key, sizeof(cache_key), "blur2:%s", url);
+    int64_t cached_bytes = -1;
+    if (x_store_media_lookup_ex(store, cache_key, out_preview_path, out_sz, &cached_bytes)) {
+        FILE *probe = fopen(out_preview_path, "rb");
+        if (probe) {
+            fclose(probe);
+            if (out_full_bytes) *out_full_bytes = cached_bytes;
+            return true;
+        }
     }
 
-    char cache_key[540];
-    snprintf(cache_key, sizeof(cache_key), "blur:%s", url);
-    if (x_store_media_lookup(store, cache_key, out_preview_path, out_sz)) {
-        FILE *probe = fopen(out_preview_path, "rb");
-        if (probe) { fclose(probe); return true; }
+    int64_t full_bytes = -1;
+    if (http && out_full_bytes) {
+        full_bytes = x_http_head_size(http, url);
+        *out_full_bytes = full_bytes;
     }
 
     uint64_t h = fnv1a_64(url);
 #ifdef _WIN32
-    snprintf(out_preview_path, out_sz, "%s\\%016llx_blur.png", media_dir, (unsigned long long)h);
+    snprintf(out_preview_path, out_sz, "%s\\%016llx_blur2.png", media_dir, (unsigned long long)h);
 #else
-    snprintf(out_preview_path, out_sz, "%s/%016llx_blur.png", media_dir, (unsigned long long)h);
+    snprintf(out_preview_path, out_sz, "%s/%016llx_blur2.png", media_dir, (unsigned long long)h);
 #endif
 
     char thumb_path[512] = {0};
@@ -460,6 +502,6 @@ bool x_media_cache_blurred_preview(XStore *store, XHttpClient *http, const char 
     }
 
     if (!make_blurred_preview_png(thumb_path, out_preview_path)) return false;
-    x_store_media_touch(store, cache_key, out_preview_path, 0);
+    x_store_media_touch(store, cache_key, out_preview_path, full_bytes > 0 ? full_bytes : 0);
     return true;
 }

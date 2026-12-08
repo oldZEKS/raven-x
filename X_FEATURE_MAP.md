@@ -26,9 +26,9 @@ Legend: ✅ native · 🟡 partial · ⬜ not yet · 🌐 WebView2 fallback
 - ✅ Bookmark / Unbookmark
 - ✅ Reply
 - ✅ Share (open on x.com)
-- ⬜ Delete / Edit own post, pin
+- ✅ Delete own post (Edit / pin pending)
 - ⬜ Polls, articles (Notes), voice notes
-- ⬜ Follow / Unfollow, mute, block, report
+- ✅ Follow / Unfollow, Mute, Block (Report pending)
 
 ## Compose
 - ✅ New post / reply / quote
@@ -39,7 +39,7 @@ Legend: ✅ native · 🟡 partial · ⬜ not yet · 🌐 WebView2 fallback
 ## Search & Explore
 - ✅ Live search (SearchTimeline)
 - 🟡 Explore topic shortcuts
-- ⬜ Trends, Who-to-follow, tabs (Top / Latest / People / Media), advanced filters
+- 🟡 Search tabs (`Top` / `Latest` / `Media`) native; Trends & People pending
 
 ## Notifications
 - ✅ Native notifications list (REST)
@@ -58,7 +58,7 @@ Legend: ✅ native · 🟡 partial · ⬜ not yet · 🌐 WebView2 fallback
 - ⬜ Edit profile, follow, banner, likes/media tabs, pinned post
 
 ## Other X Surfaces
-- ⬜ Bookmarks screen
+- ✅ Bookmarks screen (instant local cache + live GraphQL sync)
 - ⬜ Lists
 - ⬜ Communities
 - ⬜ Spaces (audio)

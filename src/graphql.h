@@ -23,6 +23,8 @@ typedef struct XGraphQLConfig {
     char search_timeline_id[64];
     char create_friendship_id[64];
     char destroy_friendship_id[64];
+    char bookmarks_id[64];
+    char delete_tweet_id[64];
     char features_json[4096];
     bool loaded;
 } XGraphQLConfig;
@@ -61,7 +63,24 @@ bool x_graphql_create_tweet(XHttpClient *http, const XGraphQLConfig *cfg,
 
 bool x_graphql_search_tweets(XHttpClient *http, const XGraphQLConfig *cfg,
                              const XSession *session, const XTxIdState *tx_state,
-                             const char *query, XTimelinePage *out_page, int *out_http_status);
+                             const char *query, const char *product,
+                             XTimelinePage *out_page, int *out_http_status);
+
+bool x_graphql_fetch_bookmarks(XHttpClient *http, const XGraphQLConfig *cfg,
+                               const XSession *session, const XTxIdState *tx_state,
+                               XTimelinePage *out_page, int *out_http_status);
+
+bool x_graphql_delete_tweet(XHttpClient *http, const XGraphQLConfig *cfg,
+                            const XSession *session, const XTxIdState *tx_state,
+                            const char *tweet_id, int *out_http_status);
+
+bool x_graphql_mute_user(XHttpClient *http, const XGraphQLConfig *cfg,
+                         const XSession *session, const char *user_id,
+                         bool do_mute, int *out_http_status);
+
+bool x_graphql_block_user(XHttpClient *http, const XGraphQLConfig *cfg,
+                          const XSession *session, const char *user_id,
+                          bool do_block, int *out_http_status);
 
 typedef struct XUserProfile {
     char id[32];

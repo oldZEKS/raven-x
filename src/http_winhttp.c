@@ -35,6 +35,8 @@ XHttpClient *x_http_create(void) {
     WinHttpSetOption(c->hSession, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2, sizeof(http2));
     DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
     WinHttpSetOption(c->hSession, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+    /* Bounded timeouts (ms): resolve 5s, connect 8s, send 10s, receive 15s */
+    WinHttpSetTimeouts(c->hSession, 5000, 8000, 10000, 15000);
     return c;
 }
 
@@ -229,14 +231,25 @@ int64_t x_http_head_size(XHttpClient *client, const char *url) {
 }
 
 bool x_http_download_file(XHttpClient *client, const char *url, const char *dest_path) {
+    if (!dest_path || !dest_path[0]) return false;
     XHttpResponse res;
     if (!x_http_get(client, url, NULL, &res)) return false;
     bool ok = false;
     if (res.status_code == 200 && res.body && res.body_len > 0) {
-        FILE *fp = fopen(dest_path, "wb");
+        char tmp_path[560];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu", dest_path, (unsigned long)GetCurrentThreadId());
+        FILE *fp = fopen(tmp_path, "wb");
         if (fp) {
             ok = (fwrite(res.body, 1, res.body_len, fp) == res.body_len);
-            fclose(fp);
+            if (fclose(fp) != 0) ok = false;
+        }
+        if (ok) {
+            if (!MoveFileExA(tmp_path, dest_path, MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileA(tmp_path);
+                ok = false;
+            }
+        } else {
+            DeleteFileA(tmp_path);
         }
     }
     x_http_response_free(&res);

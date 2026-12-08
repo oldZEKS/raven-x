@@ -1,17 +1,20 @@
 <Theme Name="XClean" Look="WindowsDark" Accent="#1D9BF0" CornerRadius="0">
   <Colors
-    Background="#000000F2"
+    Background="#000000FF"
     Panel="#00000000"
     Surface="#00000000"
-    Border="#FFFFFF1A"
+    Border="#2F3336"
     Text="#E7E9EA"
     TextSecondary="#71767B"
     Accent="#1D9BF0"
   />
-  <Style Widget="Button" CornerRadius="10" Background="#00000000" Border="#00000000" BorderWidth="0"/>
-  <Style Widget="Button" State="Hovered" Background="#FFFFFF0F" Border="#00000000" BorderWidth="0"/>
-  <Style Widget="Button" State="Pressed" Background="#FFFFFF1A" Border="#00000000" BorderWidth="0"/>
-  <Style Widget="TextInput" CornerRadius="12" Background="#FFFFFF0D" Border="#FFFFFF1C"/>
-  <Style Widget="RichTextEditor" CornerRadius="14" Background="#00000038" Border="#FFFFFF18"/>
-  <Style Widget="Border" CornerRadius="18" Background="#00000048" Border="#FFFFFF26"/>
+  <Style Widget="Button" CornerRadius="0" Padding="0" Background="#00000000" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="Button" State="Hovered" Background="#FFFFFF08" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="Button" State="Pressed" Background="#FFFFFF12" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="TextInput" CornerRadius="12" Background="#16181C" Border="#2F3336"/>
+  <Style Widget="RichTextEditor" CornerRadius="12" Background="#16181C" Border="#2F3336"/>
+  <Style Widget="Border" CornerRadius="12" Background="#00000000" Border="#2F3336"/>
+  <Style Widget="ScrollBar" CornerRadius="4" Background="#00000000" Foreground="#FFFFFF22" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="ScrollBar" State="Hovered" Background="#00000000" Foreground="#FFFFFF48" Border="#00000000" BorderWidth="0"/>
+  <Style Widget="ScrollBar" State="Pressed" Background="#00000000" Foreground="#1D9BF0AA" Border="#00000000" BorderWidth="0"/>
 </Theme>

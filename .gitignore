@@ -15,3 +15,11 @@ build_log.txt
 # IDE / local
 .vs/
 CMakeUserPresets.json
+build/
+*.zip
+*.dpapi
+*.db
+*.db-wal
+*.db-shm
+*curl*.txt
+drafts.txt
